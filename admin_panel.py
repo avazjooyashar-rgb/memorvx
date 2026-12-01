@@ -69,9 +69,15 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, user_id INTEGER, ts INTEGER)""",
         """CREATE TABLE IF NOT EXISTS banned (user_id INTEGER PRIMARY KEY)""",
         """CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""",
+        """CREATE TABLE IF NOT EXISTS votes (
+            code TEXT, user_id INTEGER, value INTEGER, PRIMARY KEY (code, user_id))""",
     ]
-    for s in stmts:
-        query(s, fetch=None)
+    for st in stmts:
+        query(st, fetch=None)
+    cols = [r[1] for r in query("PRAGMA table_info(songs)")]
+    if "num" not in cols:
+        query("ALTER TABLE songs ADD COLUMN num INTEGER", fetch=None)
+    query("CREATE UNIQUE INDEX IF NOT EXISTS idx_songs_num ON songs(num)", fetch=None)
 
 
 # --- تنظیمات ---
@@ -109,7 +115,61 @@ def get_song(code):
 
 
 def get_song_full(code):
-    return query("SELECT code, title, downloads FROM songs WHERE code=?", (code,), "one")
+    return query("SELECT code, title, downloads, num FROM songs WHERE code=?", (code,), "one")
+
+
+_DIG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def norm_digits(text):
+    return (text or "").translate(_DIG)
+
+
+def next_num():
+    m = scalar("SELECT MAX(num) FROM songs")
+    return m + 1 if m else None
+
+
+def code_by_num(n):
+    row = query("SELECT code FROM songs WHERE num=?", (n,), "one")
+    return row[0] if row else None
+
+
+def set_song_num(code, n):
+    owner = query("SELECT code FROM songs WHERE num=?", (n,), "one")
+    if owner and owner[0] != code:
+        return False
+    query("UPDATE songs SET num=? WHERE code=?", (n, code), None)
+    return True
+
+
+def vote(code, uid, val):
+    cur = query("SELECT value FROM votes WHERE code=? AND user_id=?", (code, uid), "one")
+    if cur and cur[0] == val:
+        query("DELETE FROM votes WHERE code=? AND user_id=?", (code, uid), None)
+        return None
+    query(
+        "INSERT INTO votes (code, user_id, value) VALUES (?,?,?) "
+        "ON CONFLICT(code, user_id) DO UPDATE SET value=excluded.value",
+        (code, uid, val),
+        None,
+    )
+    return val
+
+
+def vote_keyboard(code):
+    likes = scalar("SELECT COUNT(*) FROM votes WHERE code=? AND value=1", (code,))
+    dislikes = scalar("SELECT COUNT(*) FROM votes WHERE code=? AND value=-1", (code,))
+    dl = scalar("SELECT downloads FROM songs WHERE code=?", (code,))
+    return InlineKeyboardMarkup(
+        [
+            [
+                btn(f"📥 {dl}", f"v:{code}:0"),
+                btn(f"👍 {likes}", f"v:{code}:1"),
+                btn(f"👎 {dislikes}", f"v:{code}:-1"),
+            ],
+        ]
+    )
 
 
 def inc_download(code, user_id):
@@ -119,11 +179,12 @@ def inc_download(code, user_id):
 
 def delete_song(code):
     query("DELETE FROM songs WHERE code=?", (code,), None)
+    query("DELETE FROM votes WHERE code=?", (code,), None)
 
 
 def list_songs(page):
     return query(
-        "SELECT code, title, downloads FROM songs ORDER BY rowid DESC LIMIT ? OFFSET ?",
+        "SELECT code, title, downloads, num FROM songs ORDER BY rowid DESC LIMIT ? OFFSET ?",
         (PER_PAGE, page * PER_PAGE),
     )
 
@@ -467,7 +528,10 @@ async def r_songs(q, context, page):
     pages = max(1, -(-total // PER_PAGE))
     page = max(0, min(page, pages - 1))
     rows = list_songs(page)
-    kb = [[btn(f"🎵 {short(t, 24)} · {d}", f"a:sd:{code}")] for code, t, d in rows]
+    kb = [
+        [btn(f"{'#' + str(n) + ' ' if n else ''}{short(t, 22)} · {d}", f"a:sd:{code}")]
+        for code, t, d, n in rows
+    ]
     nav = []
     if page > 0:
         nav.append(btn("⬅️ قبلی", f"a:sg:{page - 1}"))
@@ -485,15 +549,21 @@ async def r_song(q, context, code):
     if not s:
         await edit(q, "این آهنگ پیدا نشد.", back_kb("a:sg:0"))
         return
-    code, title, d = s
+    code, title, d, num = s
     link = f"https://t.me/{context.bot.username}?start={code}"
     kb = InlineKeyboardMarkup(
         [
-            [btn("📤 ارسال برای من", f"a:ss:{code}"), btn("🗑 حذف", f"a:sx:{code}")],
-            [btn("🔙 برگشت", "a:sg:0")],
+            [btn("✏️ تغییر کد", f"a:sn:{code}"), btn("📤 ارسال برای من", f"a:ss:{code}")],
+            [btn("🗑 حذف", f"a:sx:{code}"), btn("🔙 برگشت", "a:sg:0")],
         ]
     )
-    await edit(q, f"🎵 {title}\n\n📥 دانلود: {d}\n🔗 لینک دکمه:\n{link}", kb)
+    likes = scalar("SELECT COUNT(*) FROM votes WHERE code=? AND value=1", (code,))
+    dislikes = scalar("SELECT COUNT(*) FROM votes WHERE code=? AND value=-1", (code,))
+    await edit(
+        q,
+        f"🎵 {title}\n\n🔢 کد: {num if num else 'ندارد'}\n📥 دانلود: {d}\n👍 {likes}  👎 {dislikes}\n\n🔗 لینک دکمه:\n{link}",
+        kb,
+    )
 
 
 async def r_stats(q, context):
@@ -578,6 +648,7 @@ async def cancel_cmd(update, context):
     context.user_data.pop("await", None)
     context.user_data.pop("pending", None)
     context.user_data.pop("bc", None)
+    context.user_data.pop("num_for", None)
     await update.message.reply_text("باشه، لغو شد. /admin")
 
 
@@ -598,7 +669,7 @@ async def admin_cb(update, context):
         await q.answer("فقط مالک دسترسی داره", show_alert=True)
         return
     await q.answer()
-    if act not in ("bcok",):
+    if act not in ("bcok", "num"):
         context.user_data.pop("await", None)
 
     if act == "home":
@@ -650,6 +721,21 @@ async def admin_cb(update, context):
         s = get_song(arg)
         if s:
             await context.bot.send_audio(uid, s[0], caption=f"🎵 {s[1]}")
+    elif act == "sn":
+        _ask(context, "edit_num")
+        context.user_data["num_for"] = arg
+        await edit(q, "کد جدید آهنگ رو (فقط عدد) بفرست:", back_kb(f"a:sd:{arg}"))
+    elif act == "num":
+        code = context.user_data.get("num_for")
+        if not code or not set_song_num(code, int(arg)):
+            await edit(q, "این کد قابل استفاده نیست. یه عدد دیگه بفرست.")
+            return
+        context.user_data.pop("await", None)
+        context.user_data.pop("num_for", None)
+        await edit(
+            q,
+            f"✅ کد {arg} ثبت شد.\n\nحالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n(نمی‌خوای دمو بذاری؟ /cancel)",
+        )
     elif act == "sx":
         s = get_song_full(arg)
         title = s[1] if s else arg
@@ -887,6 +973,28 @@ async def h_ban(update, context):
     await msg.reply_text(f"🚫 کاربر {uid} مسدود شد.", reply_markup=back_kb("a:bn"))
 
 
+async def h_song_num(update, context, editing):
+    msg = update.message
+    code = context.user_data.get("num_for")
+    t = norm_digits((msg.text or "").strip())
+    if not code or not re.fullmatch(r"\d{1,7}", t) or int(t) == 0:
+        await msg.reply_text("فقط یه عدد بفرست (مثلاً 177). /cancel برای لغو")
+        return
+    n = int(t)
+    if not set_song_num(code, n):
+        other = query("SELECT title FROM songs WHERE num=?", (n,), "one")
+        await msg.reply_text(f"❌ کد {n} برای «{other[0] if other else ''}» استفاده شده. یه عدد دیگه بفرست.")
+        return
+    context.user_data.pop("await", None)
+    context.user_data.pop("num_for", None)
+    if editing:
+        await msg.reply_text(f"✅ کد آهنگ شد {n}", reply_markup=back_kb(f"a:sd:{code}"))
+    else:
+        await msg.reply_text(
+            f"✅ کد {n} ثبت شد.\n\nحالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n(نمی‌خوای دمو بذاری؟ /cancel)"
+        )
+
+
 async def h_text_setting(update, context, key, state):
     msg = update.message
     if not msg.text:
@@ -981,6 +1089,10 @@ async def handle_input(update, context):
         await h_text_setting(update, context, "join_text", w)
     elif w == "broadcast":
         await h_broadcast(update, context)
+    elif w == "song_num":
+        await h_song_num(update, context, editing=False)
+    elif w == "edit_num":
+        await h_song_num(update, context, editing=True)
     else:
         context.user_data.pop("await", None)
         return False
