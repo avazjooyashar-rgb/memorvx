@@ -1,0 +1,993 @@
+"""پنل مدیریت حرفه‌ای ربات mp3 (دستور /admin).
+دیتابیس، عضویت اجباری (کانال + ربات)، آمار، آهنگ‌ها، ارسال همگانی، مسدودی، تنظیمات، بکاپ."""
+import asyncio
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import tempfile
+import time
+
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ChatMemberStatus
+from telegram.error import BadRequest, Forbidden, RetryAfter
+from telegram.ext import CallbackQueryHandler, CommandHandler
+
+log = logging.getLogger("admin_panel")
+
+DB_PATH = "songs.db"
+OWNERS = set()
+
+DEFAULT_WELCOME = "سلام 👋\nبرای دریافت آهنگ، روی دکمه‌ی زیر پست‌های کانال بزن."
+DEFAULT_JOIN = "برای دریافت آهنگ اول باید تو کانال‌ها و ربات‌های زیر عضو بشی 👇"
+PER_PAGE = 8
+
+
+def configure(db_path, owners):
+    global DB_PATH, OWNERS
+    DB_PATH = db_path
+    OWNERS = set(owners)
+
+
+# ====================== دیتابیس ======================
+def query(sql, params=(), fetch="all"):
+    con = sqlite3.connect(DB_PATH)
+    try:
+        cur = con.execute(sql, params)
+        res = cur.fetchall() if fetch == "all" else cur.fetchone() if fetch == "one" else None
+        con.commit()
+        return res
+    finally:
+        con.close()
+
+
+def scalar(sql, params=()):
+    row = query(sql, params, "one")
+    return row[0] if row and row[0] is not None else 0
+
+
+def now():
+    return int(time.time())
+
+
+def init_db():
+    stmts = [
+        """CREATE TABLE IF NOT EXISTS songs (
+            code TEXT PRIMARY KEY, file_id TEXT NOT NULL, title TEXT,
+            downloads INTEGER DEFAULT 0)""",
+        """CREATE TABLE IF NOT EXISTS channels (
+            chat_id INTEGER PRIMARY KEY, title TEXT, username TEXT, link TEXT,
+            is_main INTEGER DEFAULT 0)""",
+        """CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, name TEXT)""",
+        """CREATE TABLE IF NOT EXISTS bots (
+            username TEXT PRIMARY KEY, title TEXT, token TEXT, link TEXT)""",
+        """CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY, name TEXT, username TEXT,
+            joined_at INTEGER, last_seen INTEGER)""",
+        """CREATE TABLE IF NOT EXISTS downloads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, user_id INTEGER, ts INTEGER)""",
+        """CREATE TABLE IF NOT EXISTS banned (user_id INTEGER PRIMARY KEY)""",
+        """CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""",
+    ]
+    for s in stmts:
+        query(s, fetch=None)
+
+
+# --- تنظیمات ---
+def get_setting(key, default=None):
+    row = query("SELECT value FROM settings WHERE key=?", (key,), "one")
+    return row[0] if row else default
+
+
+def set_setting(key, value):
+    query(
+        "INSERT INTO settings (key, value) VALUES (?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+        None,
+    )
+
+
+def del_setting(key):
+    query("DELETE FROM settings WHERE key=?", (key,), None)
+
+
+def force_on():
+    return get_setting("force_on", "1") == "1"
+
+
+# --- آهنگ‌ها ---
+def add_song(file_id, title):
+    code = secrets.token_urlsafe(6)
+    query("INSERT INTO songs (code, file_id, title) VALUES (?,?,?)", (code, file_id, title), None)
+    return code
+
+
+def get_song(code):
+    return query("SELECT file_id, title FROM songs WHERE code=?", (code,), "one")
+
+
+def get_song_full(code):
+    return query("SELECT code, title, downloads FROM songs WHERE code=?", (code,), "one")
+
+
+def inc_download(code, user_id):
+    query("UPDATE songs SET downloads = downloads + 1 WHERE code=?", (code,), None)
+    query("INSERT INTO downloads (code, user_id, ts) VALUES (?,?,?)", (code, user_id, now()), None)
+
+
+def delete_song(code):
+    query("DELETE FROM songs WHERE code=?", (code,), None)
+
+
+def list_songs(page):
+    return query(
+        "SELECT code, title, downloads FROM songs ORDER BY rowid DESC LIMIT ? OFFSET ?",
+        (PER_PAGE, page * PER_PAGE),
+    )
+
+
+# --- کاربران / مسدودی ---
+def track_user(user):
+    t = now()
+    query(
+        """INSERT INTO users (user_id, name, username, joined_at, last_seen)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             name=excluded.name, username=excluded.username, last_seen=excluded.last_seen""",
+        (user.id, user.full_name, user.username, t, t),
+        None,
+    )
+
+
+def is_banned(uid):
+    return query("SELECT 1 FROM banned WHERE user_id=?", (uid,), "one") is not None
+
+
+def ban(uid):
+    query("INSERT OR IGNORE INTO banned (user_id) VALUES (?)", (uid,), None)
+
+
+def unban(uid):
+    query("DELETE FROM banned WHERE user_id=?", (uid,), None)
+
+
+# --- کانال‌ها ---
+def list_channels():
+    return query(
+        "SELECT chat_id, title, username, link, is_main FROM channels ORDER BY is_main DESC, rowid"
+    )
+
+
+def get_main_channel():
+    rows = list_channels()
+    return rows[0] if rows else None
+
+
+def add_channel(chat_id, title, username, link):
+    has_main = query("SELECT 1 FROM channels WHERE is_main=1", (), "one")
+    query(
+        """INSERT INTO channels (chat_id, title, username, link, is_main) VALUES (?,?,?,?,?)
+           ON CONFLICT(chat_id) DO UPDATE SET
+             title=excluded.title, username=excluded.username, link=excluded.link""",
+        (chat_id, title, username, link, 0 if has_main else 1),
+        None,
+    )
+
+
+def del_channel(chat_id):
+    query("DELETE FROM channels WHERE chat_id=?", (chat_id,), None)
+    if not query("SELECT 1 FROM channels WHERE is_main=1", (), "one"):
+        query(
+            "UPDATE channels SET is_main=1 WHERE chat_id=(SELECT chat_id FROM channels LIMIT 1)",
+            (),
+            None,
+        )
+
+
+def set_main_channel(chat_id):
+    query("UPDATE channels SET is_main=0", (), None)
+    query("UPDATE channels SET is_main=1 WHERE chat_id=?", (chat_id,), None)
+
+
+# --- ربات‌ها ---
+def list_bots():
+    return query("SELECT username, title, token, link FROM bots ORDER BY rowid")
+
+
+def add_bot(username, title, token, link):
+    query(
+        """INSERT INTO bots (username, title, token, link) VALUES (?,?,?,?)
+           ON CONFLICT(username) DO UPDATE SET
+             title=excluded.title, token=excluded.token, link=excluded.link""",
+        (username.lower(), title, token, link),
+        None,
+    )
+
+
+def del_bot(username):
+    query("DELETE FROM bots WHERE username=?", (username,), None)
+
+
+# --- ادمین‌ها ---
+def list_admins():
+    return query("SELECT user_id, name FROM admins ORDER BY rowid")
+
+
+def add_admin(uid, name):
+    query(
+        "INSERT INTO admins (user_id, name) VALUES (?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name",
+        (uid, name),
+        None,
+    )
+
+
+def del_admin(uid):
+    query("DELETE FROM admins WHERE user_id=?", (uid,), None)
+
+
+def is_owner(uid):
+    return uid in OWNERS
+
+
+def is_admin(uid):
+    return uid in OWNERS or query("SELECT 1 FROM admins WHERE user_id=?", (uid,), "one") is not None
+
+
+# ====================== کمکی ======================
+def short(text, n=28):
+    text = text or "-"
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def btn(text, data=None, url=None):
+    if url:
+        return InlineKeyboardButton(text, url=url)
+    return InlineKeyboardButton(text, callback_data=data)
+
+
+def back_kb(target="a:home"):
+    return InlineKeyboardMarkup([[btn("🔙 برگشت", target)]])
+
+
+def main_tag():
+    ch = get_main_channel()
+    if not ch:
+        return ""
+    _, title, username, _, _ = ch
+    return f"@{username}" if username else (title or "")
+
+
+async def bot_is_admin(bot, chat_id):
+    try:
+        m = await bot.get_chat_member(chat_id, bot.id)
+        return m.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
+    except Exception:
+        return False
+
+
+async def resolve_channel(bot, ref):
+    """ref: '@username' یا آیدی عددی -> (chat_id, title, username, link)"""
+    chat = await bot.get_chat(ref)
+    if chat.type not in ("channel", "supergroup"):
+        raise ValueError("این یه کانال یا سوپرگروه نیست.")
+    if not await bot_is_admin(bot, chat.id):
+        raise ValueError("ربات ادمین این کانال نیست. اول ربات رو ادمین کن، بعد دوباره امتحان کن.")
+    if chat.username:
+        link = f"https://t.me/{chat.username}"
+    else:
+        try:
+            link = await bot.export_chat_invite_link(chat.id)
+        except Exception:
+            raise ValueError("لینک دعوت ساخته نشد. به ربات دسترسی «دعوت کاربران با لینک» بده.")
+    return chat.id, chat.title, chat.username, link
+
+
+async def seed_channels(bot, refs):
+    """کانال‌های اولیه (فقط وقتی جدول خالیه)."""
+    if scalar("SELECT COUNT(*) FROM channels") or not refs:
+        return
+    for ref in refs:
+        try:
+            ref = int(ref) if re.fullmatch(r"-?\d+", ref) else ref
+            add_channel(*await resolve_channel(bot, ref))
+            log.info("seed channel added: %s", ref)
+        except Exception as e:
+            log.warning("seed channel %s failed: %s", ref, e)
+
+
+# ====================== عضویت اجباری (کانال + ربات) ======================
+_aux = {}
+
+
+async def _is_member(bot, chat_id, user_id):
+    try:
+        m = await bot.get_chat_member(chat_id, user_id)
+        return m.status in (
+            ChatMemberStatus.MEMBER,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.OWNER,
+        ) or (m.status == ChatMemberStatus.RESTRICTED and m.is_member)
+    except Exception as e:
+        log.warning("membership check failed for %s: %s", chat_id, e)
+        return False
+
+
+async def _aux_bot(token):
+    b = _aux.get(token)
+    if b is None:
+        b = Bot(token)
+        await b.initialize()
+        _aux[token] = b
+    return b
+
+
+async def _bot_started(token, user_id):
+    """کاربر اون ربات رو استارت کرده؟ (فقط با توکن خود ربات قابل چکه)"""
+    try:
+        b = await _aux_bot(token)
+        await b.get_chat(user_id)
+        return True
+    except (BadRequest, Forbidden):
+        return False
+    except Exception as e:
+        log.warning("bot-start check failed: %s", e)
+        return False
+
+
+async def check_requirements(bot, user_id):
+    """خروجی: (missing, extras) — هر کدوم لیست (متن دکمه, لینک).
+    اگه چیزی کم نباشه هر دو خالی‌ان."""
+    if not force_on():
+        return [], []
+    missing, extras = [], []
+    for chat_id, title, _u, link, _m in list_channels():
+        if not await _is_member(bot, chat_id, user_id):
+            missing.append((f"📢 {short(title)}", link))
+    for _uname, title, token, link in list_bots():
+        if token:
+            if not await _bot_started(token, user_id):
+                missing.append((f"🤖 {short(title)} (استارت بزن)", link))
+        else:
+            extras.append((f"🤖 {short(title)} (اختیاری)", link))
+    if not missing:
+        return [], []
+    return missing, extras
+
+
+def join_keyboard(code, missing, extras=()):
+    rows = [[btn(label, url=link)] for label, link in list(missing) + list(extras)]
+    rows.append([btn("✅ عضو شدم", f"check:{code}")])
+    return InlineKeyboardMarkup(rows)
+
+
+# ====================== داشبورد ======================
+def get_stats():
+    t = now()
+    day, week = t - 86400, t - 7 * 86400
+    return {
+        "users": scalar("SELECT COUNT(*) FROM users"),
+        "u24": scalar("SELECT COUNT(*) FROM users WHERE joined_at>=?", (day,)),
+        "u7": scalar("SELECT COUNT(*) FROM users WHERE joined_at>=?", (week,)),
+        "act7": scalar("SELECT COUNT(*) FROM users WHERE last_seen>=?", (week,)),
+        "songs": scalar("SELECT COUNT(*) FROM songs"),
+        "dl": scalar("SELECT COALESCE(SUM(downloads),0) FROM songs"),
+        "d24": scalar("SELECT COUNT(*) FROM downloads WHERE ts>=?", (day,)),
+        "d7": scalar("SELECT COUNT(*) FROM downloads WHERE ts>=?", (week,)),
+        "channels": scalar("SELECT COUNT(*) FROM channels"),
+        "bots": scalar("SELECT COUNT(*) FROM bots"),
+        "banned": scalar("SELECT COUNT(*) FROM banned"),
+    }
+
+
+def dashboard_text():
+    s = get_stats()
+    on = "روشن ✅" if force_on() else "خاموش ⛔️"
+    return (
+        "🛠 داشبورد مدیریت\n\n"
+        f"👥 کاربران: {s['users']}  (۲۴ساعت: +{s['u24']} | ۷روز: +{s['u7']})\n"
+        f"🟢 فعال ۷ روز اخیر: {s['act7']}\n"
+        f"🎵 آهنگ‌ها: {s['songs']} — دانلود: {s['dl']} (۲۴ساعت: {s['d24']})\n"
+        f"📢 کانال‌ها: {s['channels']} | 🤖 ربات‌ها: {s['bots']} | 🚫 مسدود: {s['banned']}\n"
+        f"🔒 عضویت اجباری: {on}"
+    )
+
+
+def dashboard_kb(uid):
+    rows = [
+        [btn("📢 کانال‌ها", "a:ch"), btn("🤖 ربات‌ها", "a:bt")],
+        [btn("🎵 آهنگ‌ها", "a:sg:0"), btn("📊 آمار", "a:st")],
+        [btn("📣 ارسال همگانی", "a:bc"), btn("🚫 مسدودی‌ها", "a:bn")],
+        [btn("⚙️ تنظیمات", "a:se")],
+    ]
+    if is_owner(uid):
+        rows[-1].append(btn("👤 ادمین‌ها", "a:ad"))
+        rows.append([btn("💾 بکاپ دیتابیس", "a:bk")])
+    rows.append([btn("🔄 بروزرسانی", "a:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def edit(q, text, kb=None):
+    try:
+        await q.edit_message_text(text, reply_markup=kb)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            log.warning("edit failed: %s", e)
+    except Exception as e:
+        log.warning("edit failed: %s", e)
+
+
+async def r_home(q, context):
+    await edit(q, dashboard_text(), dashboard_kb(q.from_user.id))
+
+
+async def r_channels(q, context):
+    rows = list_channels()
+    lines = ["📢 کانال‌های عضویت اجباری", "⭐ = کانال اصلی (دمو و اسم زیر آهنگ برای این کانال)\n"]
+    kb = []
+    if not rows:
+        lines.append("هنوز کانالی اضافه نشده.")
+    for chat_id, title, username, _link, is_main in rows:
+        ok = await bot_is_admin(context.bot, chat_id)
+        uname = f" (@{username})" if username else ""
+        lines.append(f"{'⭐ ' if is_main else ''}{title}{uname} {'✅' if ok else '⚠️ ربات ادمین نیست'}")
+        kb.append(
+            [
+                btn(f"⭐ {short(title, 18)}", f"a:chmain:{chat_id}"),
+                btn("🗑 حذف", f"a:chdel:{chat_id}"),
+            ]
+        )
+    kb.append([btn("➕ افزودن کانال", "a:chadd")])
+    kb.append([btn("🔙 برگشت", "a:home")])
+    await edit(q, "\n".join(lines), InlineKeyboardMarkup(kb))
+
+
+async def r_bots(q, context):
+    rows = list_bots()
+    lines = [
+        "🤖 ربات‌های عضویت اجباری\n",
+        "✅ تایید واقعی = توکن ربات ثبت شده و استارت کاربر واقعاً چک می‌شه (اجباری).",
+        "🔗 فقط لینک = فقط به کاربر نشون داده می‌شه و اجباری نیست.\n",
+    ]
+    kb = []
+    if not rows:
+        lines.append("هنوز رباتی اضافه نشده.")
+    for username, title, token, _link in rows:
+        lines.append(f"{'✅' if token else '🔗'} @{username}")
+        kb.append([btn(f"🗑 حذف @{username}", f"a:btdel:{username}")])
+    kb.append([btn("➕ افزودن ربات", "a:btadd")])
+    kb.append([btn("🔙 برگشت", "a:home")])
+    await edit(q, "\n".join(lines), InlineKeyboardMarkup(kb))
+
+
+async def r_songs(q, context, page):
+    total = scalar("SELECT COUNT(*) FROM songs")
+    pages = max(1, -(-total // PER_PAGE))
+    page = max(0, min(page, pages - 1))
+    rows = list_songs(page)
+    kb = [[btn(f"🎵 {short(t, 24)} · {d}", f"a:sd:{code}")] for code, t, d in rows]
+    nav = []
+    if page > 0:
+        nav.append(btn("⬅️ قبلی", f"a:sg:{page - 1}"))
+    nav.append(btn(f"{page + 1}/{pages}", "a:sg:%d" % page))
+    if page < pages - 1:
+        nav.append(btn("بعدی ➡️", f"a:sg:{page + 1}"))
+    kb.append(nav)
+    kb.append([btn("🔙 برگشت", "a:home")])
+    text = f"🎵 آهنگ‌ها ({total})\nروی هر آهنگ بزن تا لینک و مدیریتش رو ببینی." if total else "هنوز آهنگی ثبت نشده."
+    await edit(q, text, InlineKeyboardMarkup(kb))
+
+
+async def r_song(q, context, code):
+    s = get_song_full(code)
+    if not s:
+        await edit(q, "این آهنگ پیدا نشد.", back_kb("a:sg:0"))
+        return
+    code, title, d = s
+    link = f"https://t.me/{context.bot.username}?start={code}"
+    kb = InlineKeyboardMarkup(
+        [
+            [btn("📤 ارسال برای من", f"a:ss:{code}"), btn("🗑 حذف", f"a:sx:{code}")],
+            [btn("🔙 برگشت", "a:sg:0")],
+        ]
+    )
+    await edit(q, f"🎵 {title}\n\n📥 دانلود: {d}\n🔗 لینک دکمه:\n{link}", kb)
+
+
+async def r_stats(q, context):
+    s = get_stats()
+    top = query("SELECT title, downloads FROM songs ORDER BY downloads DESC LIMIT 5")
+    lines = [
+        "📊 آمار\n",
+        f"👥 کاربران: {s['users']}",
+        f"   جدید: ۲۴ساعت {s['u24']} | ۷روز {s['u7']}",
+        f"   فعال ۷ روز اخیر: {s['act7']}\n",
+        f"📥 دانلود کل: {s['dl']}",
+        f"   ۲۴ساعت: {s['d24']} | ۷روز: {s['d7']}\n",
+        "🏆 پردانلودترین‌ها:",
+    ]
+    lines += [f"{i}. {short(t, 30)} — {d}" for i, (t, d) in enumerate(top, 1)] or ["—"]
+    await edit(q, "\n".join(lines), back_kb())
+
+
+async def r_bans(q, context):
+    rows = query(
+        "SELECT b.user_id, COALESCE(u.name,'-') FROM banned b LEFT JOIN users u ON u.user_id=b.user_id "
+        "ORDER BY b.rowid LIMIT 20"
+    )
+    lines = [f"🚫 کاربران مسدود: {scalar('SELECT COUNT(*) FROM banned')}\n"]
+    kb = []
+    for uid, name in rows:
+        lines.append(f"• {name} ({uid})")
+        kb.append([btn(f"✅ آزاد کردن {short(name, 16)}", f"a:bnun:{uid}")])
+    kb.append([btn("➕ مسدود کردن کاربر", "a:bnadd")])
+    kb.append([btn("🔙 برگشت", "a:home")])
+    await edit(q, "\n".join(lines), InlineKeyboardMarkup(kb))
+
+
+async def r_settings(q, context):
+    on = force_on()
+    text = (
+        "⚙️ تنظیمات\n\n"
+        f"🔒 عضویت اجباری: {'روشن ✅' if on else 'خاموش ⛔️'}\n\n"
+        f"👋 متن خوش‌آمد:\n{get_setting('welcome_text', DEFAULT_WELCOME)}\n\n"
+        f"📢 متن درخواست عضویت:\n{get_setting('join_text', DEFAULT_JOIN)}"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [btn("🔓 خاموش کردن عضویت اجباری" if on else "🔒 روشن کردن عضویت اجباری", "a:setog")],
+            [btn("✏️ متن خوش‌آمد", "a:sew"), btn("✏️ متن عضویت", "a:sej")],
+            [btn("♻️ برگردوندن متن‌ها به پیش‌فرض", "a:ser")],
+            [btn("🔙 برگشت", "a:home")],
+        ]
+    )
+    await edit(q, text, kb)
+
+
+async def r_admins(q, context):
+    lines = ["👤 ادمین‌ها\n", "👑 مالک‌ها (قابل حذف نیستن):"]
+    lines += [f"• {uid}" for uid in sorted(OWNERS)]
+    admins = list_admins()
+    lines.append("\nادمین‌های اضافه:" if admins else "\nادمین اضافه‌ای نیست.")
+    kb = []
+    for uid, name in admins:
+        lines.append(f"• {name or '-'} ({uid})")
+        kb.append([btn(f"🗑 حذف {short(name or str(uid), 20)}", f"a:addel:{uid}")])
+    kb.append([btn("➕ افزودن ادمین", "a:adadd")])
+    kb.append([btn("🔙 برگشت", "a:home")])
+    await edit(q, "\n".join(lines), InlineKeyboardMarkup(kb))
+
+
+# ====================== هندلرها ======================
+OWNER_ONLY = {"ad", "adadd", "addel", "bk"}
+
+
+async def admin_cmd(update, context):
+    uid = update.effective_user.id
+    if not is_admin(uid):
+        return
+    context.user_data.pop("await", None)
+    await update.message.reply_text(dashboard_text(), reply_markup=dashboard_kb(uid))
+
+
+async def cancel_cmd(update, context):
+    if not is_admin(update.effective_user.id):
+        return
+    context.user_data.pop("await", None)
+    context.user_data.pop("pending", None)
+    context.user_data.pop("bc", None)
+    await update.message.reply_text("باشه، لغو شد. /admin")
+
+
+def _ask(context, state):
+    context.user_data["await"] = state
+
+
+async def admin_cb(update, context):
+    q = update.callback_query
+    uid = q.from_user.id
+    if not is_admin(uid):
+        await q.answer("دسترسی نداری", show_alert=True)
+        return
+    parts = q.data.split(":")
+    act = parts[1]
+    arg = parts[2] if len(parts) > 2 else None
+    if act in OWNER_ONLY and not is_owner(uid):
+        await q.answer("فقط مالک دسترسی داره", show_alert=True)
+        return
+    await q.answer()
+    if act not in ("bcok",):
+        context.user_data.pop("await", None)
+
+    if act == "home":
+        await r_home(q, context)
+    # --- کانال‌ها
+    elif act == "ch":
+        await r_channels(q, context)
+    elif act == "chadd":
+        _ask(context, "add_channel")
+        await edit(
+            q,
+            "کانال رو معرفی کن:\n• یوزرنیم (مثل @mychannel)\n• یا آیدی عددی\n"
+            "• یا یه پیام از کانال فوروارد کن (برای کانال خصوصی لازمه)\n\n"
+            "⚠️ ربات باید ادمین اون کانال باشه.",
+            back_kb("a:ch"),
+        )
+    elif act == "chdel":
+        del_channel(int(arg))
+        await r_channels(q, context)
+    elif act == "chmain":
+        set_main_channel(int(arg))
+        await r_channels(q, context)
+    # --- ربات‌ها
+    elif act == "bt":
+        await r_bots(q, context)
+    elif act == "btadd":
+        _ask(context, "add_bot")
+        await edit(
+            q,
+            "ربات رو معرفی کن:\n\n"
+            "• اگه ربات خودته: توکنش رو بفرست. پیامت بعد از ثبت پاک می‌شه و استارت کاربر "
+            "واقعاً چک می‌شه (اجباری).\n"
+            "• اگه ربات دیگه‌ایه: یوزرنیم یا لینکش رو بفرست (مثل @example_bot). "
+            "تلگرام اجازه‌ی چک کردن نمی‌ده، پس فقط به‌صورت اختیاری نشون داده می‌شه.",
+            back_kb("a:bt"),
+        )
+    elif act == "btdel":
+        row = query("SELECT token FROM bots WHERE username=?", (arg,), "one")
+        if row and row[0]:
+            _aux.pop(row[0], None)
+        del_bot(arg)
+        await r_bots(q, context)
+    # --- آهنگ‌ها
+    elif act == "sg":
+        await r_songs(q, context, int(arg or 0))
+    elif act == "sd":
+        await r_song(q, context, arg)
+    elif act == "ss":
+        s = get_song(arg)
+        if s:
+            await context.bot.send_audio(uid, s[0], caption=f"🎵 {s[1]}")
+    elif act == "sx":
+        s = get_song_full(arg)
+        title = s[1] if s else arg
+        await edit(
+            q,
+            f"«{title}» حذف بشه؟\nلینک این آهنگ دیگه کار نمی‌کنه.",
+            InlineKeyboardMarkup([[btn("✅ بله، حذف کن", f"a:sy:{arg}"), btn("❌ نه", f"a:sd:{arg}")]]),
+        )
+    elif act == "sy":
+        delete_song(arg)
+        await r_songs(q, context, 0)
+    # --- آمار
+    elif act == "st":
+        await r_stats(q, context)
+    # --- ارسال همگانی
+    elif act == "bc":
+        if context.application.bot_data.get("bc_running"):
+            await edit(q, "یه ارسال همگانی در حال انجامه. صبر کن تموم شه.", back_kb())
+            return
+        _ask(context, "broadcast")
+        n = scalar("SELECT COUNT(*) FROM users WHERE user_id NOT IN (SELECT user_id FROM banned)")
+        await edit(
+            q,
+            f"📣 پیامت رو بفرست (متن، عکس، ویدیو، فایل… هرچی).\nبه {n} کاربر ارسال می‌شه و اول یه پیش‌نمایش می‌بینی.",
+            back_kb(),
+        )
+    elif act == "bcok":
+        data = context.user_data.pop("bc", None)
+        if not data:
+            await edit(q, "پیامی برای ارسال نیست.", back_kb())
+            return
+        await edit(q, "📣 در حال ارسال…")
+        task = asyncio.create_task(
+            run_broadcast(context.application, q.message.chat_id, q.message.message_id, *data)
+        )
+        tasks = context.application.bot_data.setdefault("tasks", set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+    elif act == "bcno":
+        context.user_data.pop("bc", None)
+        await r_home(q, context)
+    # --- مسدودی
+    elif act == "bn":
+        await r_bans(q, context)
+    elif act == "bnadd":
+        _ask(context, "ban_user")
+        await edit(
+            q,
+            "آیدی عددی یا @یوزرنیم کاربر رو بفرست (یوزرنیم فقط برای کسایی که ربات رو استارت کردن کار می‌کنه) "
+            "یا یه پیام ازش فوروارد کن.",
+            back_kb("a:bn"),
+        )
+    elif act == "bnun":
+        unban(int(arg))
+        await r_bans(q, context)
+    # --- تنظیمات
+    elif act == "se":
+        await r_settings(q, context)
+    elif act == "setog":
+        set_setting("force_on", "0" if force_on() else "1")
+        await r_settings(q, context)
+    elif act == "sew":
+        _ask(context, "edit_welcome")
+        await edit(q, "متن جدید خوش‌آمد رو بفرست (وقتی کاربر /start می‌زنه نشون داده می‌شه).", back_kb("a:se"))
+    elif act == "sej":
+        _ask(context, "edit_join")
+        await edit(q, "متن جدید درخواست عضویت رو بفرست (بالای دکمه‌های عضویت نشون داده می‌شه).", back_kb("a:se"))
+    elif act == "ser":
+        del_setting("welcome_text")
+        del_setting("join_text")
+        await r_settings(q, context)
+    # --- ادمین‌ها (مالک)
+    elif act == "ad":
+        await r_admins(q, context)
+    elif act == "adadd":
+        _ask(context, "add_admin")
+        await edit(
+            q,
+            "آیدی عددی ادمین جدید رو بفرست یا یه پیام ازش فوروارد کن.\n(آیدی عددی رو از @userinfobot می‌گیره)",
+            back_kb("a:ad"),
+        )
+    elif act == "addel":
+        del_admin(int(arg))
+        await r_admins(q, context)
+    # --- بکاپ (مالک)
+    elif act == "bk":
+        tmp = os.path.join(tempfile.gettempdir(), f"songs-backup-{now()}.db")
+        src, dst = sqlite3.connect(DB_PATH), sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        try:
+            with open(tmp, "rb") as f:
+                await context.bot.send_document(
+                    uid,
+                    f,
+                    filename=f"songs-{time.strftime('%Y%m%d-%H%M')}.db",
+                    caption="💾 بکاپ دیتابیس (فقط با همین ربات قابل استفاده‌ست). جای امن نگهش دار.",
+                )
+        finally:
+            os.remove(tmp)
+
+
+# ====================== ورودی‌های متنی ادمین ======================
+def _forwarded(msg):
+    return getattr(msg, "forward_origin", None)
+
+
+async def h_add_channel(update, context):
+    msg = update.message
+    ref = None
+    origin = _forwarded(msg)
+    if origin is not None:
+        ch = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        if ch:
+            ref = ch.id
+    if ref is None and msg.text:
+        t = msg.text.strip()
+        if "t.me/+" in t or "joinchat" in t:
+            await msg.reply_text("لینک دعوت خصوصی کافی نیست. یه پیام از اون کانال به ربات فوروارد کن.")
+            return
+        m = re.search(r"(?:t\.me/|@)([A-Za-z0-9_]{4,})", t)
+        if m:
+            ref = "@" + m.group(1)
+        elif re.fullmatch(r"-?\d{5,}", t):
+            ref = int(t)
+        elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", t):
+            ref = "@" + t
+    if ref is None:
+        await msg.reply_text("ورودی نامعتبره. یوزرنیم، آیدی عددی یا پیام فوروارد شده بفرست. (/cancel برای لغو)")
+        return
+    try:
+        data = await resolve_channel(context.bot, ref)
+    except ValueError as e:
+        await msg.reply_text(f"❌ {e}")
+        return
+    except Exception as e:
+        await msg.reply_text(f"❌ کانال پیدا نشد: {e}")
+        return
+    add_channel(*data)
+    context.user_data.pop("await", None)
+    await msg.reply_text(f"✅ کانال «{data[1]}» اضافه شد.", reply_markup=back_kb("a:ch"))
+
+
+async def h_add_bot(update, context):
+    msg = update.message
+    t = (msg.text or "").strip()
+    if re.fullmatch(r"\d{6,}:[A-Za-z0-9_-]{30,}", t):
+        try:
+            await msg.delete()  # توکن تو چت نمونه
+        except Exception:
+            pass
+        try:
+            aux = Bot(t)
+            await aux.initialize()
+            me = await aux.get_me()
+        except Exception as e:
+            await context.bot.send_message(msg.chat_id, f"❌ توکن معتبر نیست: {e}")
+            return
+        _aux[t] = aux
+        add_bot(me.username, f"@{me.username}", t, f"https://t.me/{me.username}")
+        context.user_data.pop("await", None)
+        await context.bot.send_message(
+            msg.chat_id,
+            f"✅ @{me.username} با تایید واقعی اضافه شد. کاربر باید اون ربات رو استارت کرده باشه.",
+            reply_markup=back_kb("a:bt"),
+        )
+        return
+    m = re.fullmatch(
+        r"(?:https?://)?(?:t\.me/|@)?([A-Za-z][A-Za-z0-9_]{3,}[Bb][Oo][Tt])(?:\?.*)?", t
+    )
+    if not m:
+        await msg.reply_text("نامعتبره. توکن ربات یا یوزرنیمش (مثل @example_bot) رو بفرست. (/cancel برای لغو)")
+        return
+    uname = m.group(1)
+    add_bot(uname, f"@{uname}", None, f"https://t.me/{uname}")
+    context.user_data.pop("await", None)
+    await msg.reply_text(
+        f"✅ @{uname} اضافه شد (فقط لینک، اجباری نیست).", reply_markup=back_kb("a:bt")
+    )
+
+
+async def h_add_admin(update, context):
+    msg = update.message
+    if not is_owner(update.effective_user.id):
+        return
+    new_id, name = None, None
+    origin = _forwarded(msg)
+    su = getattr(origin, "sender_user", None) if origin is not None else None
+    if su:
+        new_id, name = su.id, su.full_name
+    elif msg.text and re.fullmatch(r"\d{5,}", msg.text.strip()):
+        new_id = int(msg.text.strip())
+        try:
+            ch = await context.bot.get_chat(new_id)
+            name = ch.full_name or ch.first_name
+        except Exception:
+            name = None
+    if new_id is None:
+        await msg.reply_text(
+            "آیدی عددی بفرست یا یه پیام فوروارد شده. اگه کاربر فوروارد رو مخفی کرده، آیدی عددی لازمه. (/cancel برای لغو)"
+        )
+        return
+    add_admin(new_id, name or "-")
+    context.user_data.pop("await", None)
+    await msg.reply_text(f"✅ ادمین اضافه شد: {name or ''} ({new_id})", reply_markup=back_kb("a:ad"))
+
+
+async def h_ban(update, context):
+    msg = update.message
+    uid = None
+    origin = _forwarded(msg)
+    su = getattr(origin, "sender_user", None) if origin is not None else None
+    if su:
+        uid = su.id
+    elif msg.text:
+        t = msg.text.strip()
+        if re.fullmatch(r"\d{5,}", t):
+            uid = int(t)
+        else:
+            row = query(
+                "SELECT user_id FROM users WHERE lower(username)=?", (t.lstrip("@").lower(),), "one"
+            )
+            uid = row[0] if row else None
+    if uid is None:
+        await msg.reply_text("کاربر پیدا نشد. آیدی عددی بفرست یا پیام فوروارد کن. (/cancel برای لغو)")
+        return
+    if is_admin(uid):
+        await msg.reply_text("نمی‌شه ادمین رو مسدود کرد.")
+        return
+    ban(uid)
+    context.user_data.pop("await", None)
+    await msg.reply_text(f"🚫 کاربر {uid} مسدود شد.", reply_markup=back_kb("a:bn"))
+
+
+async def h_text_setting(update, context, key, state):
+    msg = update.message
+    if not msg.text:
+        await msg.reply_text("فقط متن بفرست. (/cancel برای لغو)")
+        return
+    set_setting(key, msg.text)
+    context.user_data.pop("await", None)
+    await msg.reply_text("✅ ذخیره شد.", reply_markup=back_kb("a:se"))
+
+
+async def h_broadcast(update, context):
+    msg = update.message
+    context.user_data["bc"] = (msg.chat_id, msg.message_id)
+    context.user_data.pop("await", None)
+    n = scalar("SELECT COUNT(*) FROM users WHERE user_id NOT IN (SELECT user_id FROM banned)")
+    try:
+        await context.bot.copy_message(msg.chat_id, msg.chat_id, msg.message_id)  # پیش‌نمایش
+    except Exception as e:
+        await msg.reply_text(f"❌ این پیام قابل ارسال نیست: {e}")
+        context.user_data.pop("bc", None)
+        return
+    await msg.reply_text(
+        f"👆 پیش‌نمایش. برای {n} کاربر ارسال بشه؟",
+        reply_markup=InlineKeyboardMarkup(
+            [[btn(f"✅ ارسال برای {n} نفر", "a:bcok"), btn("❌ لغو", "a:bcno")]]
+        ),
+    )
+
+
+async def run_broadcast(app, admin_chat, status_msg_id, from_chat, mid):
+    app.bot_data["bc_running"] = True
+    users = [r[0] for r in query("SELECT user_id FROM users WHERE user_id NOT IN (SELECT user_id FROM banned)")]
+    ok = fail = 0
+
+    async def one(uid):
+        await app.bot.copy_message(uid, from_chat, mid)
+
+    try:
+        for i, uid in enumerate(users, 1):
+            try:
+                await one(uid)
+                ok += 1
+            except RetryAfter as e:
+                ra = e.retry_after
+                await asyncio.sleep((ra.total_seconds() if hasattr(ra, "total_seconds") else ra) + 1)
+                try:
+                    await one(uid)
+                    ok += 1
+                except Exception:
+                    fail += 1
+            except Exception:
+                fail += 1
+            if i % 30 == 0:
+                try:
+                    await app.bot.edit_message_text(
+                        f"📣 در حال ارسال… {i}/{len(users)}", admin_chat, status_msg_id
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(0.05)
+    finally:
+        app.bot_data["bc_running"] = False
+    try:
+        await app.bot.edit_message_text(
+            f"✅ ارسال همگانی تموم شد.\nموفق: {ok}\nناموفق (ربات رو بلاک کردن و…): {fail}",
+            admin_chat,
+            status_msg_id,
+            reply_markup=back_kb(),
+        )
+    except Exception:
+        pass
+
+
+async def handle_input(update, context):
+    """اگه ادمین منتظر ورودی بود مصرفش می‌کنه و True برمی‌گردونه."""
+    if not is_admin(update.effective_user.id):
+        return False
+    w = context.user_data.get("await")
+    if not w:
+        return False
+    if w == "add_channel":
+        await h_add_channel(update, context)
+    elif w == "add_bot":
+        await h_add_bot(update, context)
+    elif w == "add_admin":
+        await h_add_admin(update, context)
+    elif w == "ban_user":
+        await h_ban(update, context)
+    elif w == "edit_welcome":
+        await h_text_setting(update, context, "welcome_text", w)
+    elif w == "edit_join":
+        await h_text_setting(update, context, "join_text", w)
+    elif w == "broadcast":
+        await h_broadcast(update, context)
+    else:
+        context.user_data.pop("await", None)
+        return False
+    return True
+
+
+def register(app):
+    app.add_handler(CommandHandler(["admin", "panel"], admin_cmd))
+    app.add_handler(CommandHandler(["cancel", "skip"], cancel_cmd))
+    app.add_handler(CallbackQueryHandler(admin_cb, pattern=r"^a:"))
