@@ -55,23 +55,35 @@ ap.configure(DB_PATH, OWNER_IDS)
 
 async def send_song(bot, chat_id, code):
     song = ap.get_song(code)
-    if not song:
+    full = ap.get_song_full(code)
+    if not song or not full:
         await bot.send_message(chat_id, "❌ این آهنگ پیدا نشد یا حذف شده.")
         return
     file_id, title = song
-    tag = html.escape(ap.main_tag())
-    caption = f"🎵 <b>{html.escape(title)}</b>" + (f"\n\n📣 {tag}" if tag else "")
-    await bot.send_audio(chat_id, file_id, caption=caption, parse_mode=ParseMode.HTML)
+    num = full[3]
     ap.inc_download(code, chat_id)
-
-
-def demo_caption(title):
-    t = html.escape(title)
+    caption = f"🎵 <b>{html.escape(title)}</b>"
+    if num:
+        caption += f"\n🔢 کد: <b>{num}</b> · نسخه‌ی کامل"
     tag = html.escape(ap.main_tag())
-    cap = (
-        f"🎵 <b>{t}</b>\n\n"
-        "<blockquote>🎧 این فقط دموئه! نسخه‌ی کامل با کیفیت اصلی رو از دکمه‌ی زیر بگیر 👇</blockquote>"
+    if tag:
+        caption += f"\n\n📣 {tag}"
+    await bot.send_audio(
+        chat_id,
+        file_id,
+        caption=caption,
+        parse_mode=ParseMode.HTML,
+        reply_markup=ap.vote_keyboard(code),
     )
+
+
+def demo_caption(title, num):
+    parts = [f"🎵 <b>{html.escape(title)}</b>"]
+    if num:
+        parts.append(f"🔢 کد: <b>{num}</b>")
+    hint = "🎧 این فقط دموئه! نسخه‌ی کامل با کیفیت اصلی رو از دکمه‌ی زیر بگیر 👇"
+    cap = "\n".join(parts) + f"\n\n<blockquote>{hint}</blockquote>"
+    tag = html.escape(ap.main_tag())
     if tag:
         cap += f"\n\n📣 {tag}"
     return cap
@@ -89,6 +101,18 @@ def demo_keyboard(link, title, main):
 
 
 # ---------- کاربر ----------
+async def deliver(update: Update, context: ContextTypes.DEFAULT_TYPE, code):
+    user = update.effective_user
+    missing, extras = await ap.check_requirements(context.bot, user.id)
+    if not missing:
+        await send_song(context.bot, user.id, code)
+    else:
+        await update.message.reply_text(
+            ap.get_setting("join_text", ap.DEFAULT_JOIN),
+            reply_markup=ap.join_keyboard(code, missing, extras),
+        )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if ap.is_banned(user.id) and not ap.is_admin(user.id):
@@ -107,15 +131,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ap.get_song(code):
         await update.message.reply_text("❌ این آهنگ پیدا نشد.")
         return
-
-    missing, extras = await ap.check_requirements(context.bot, user.id)
-    if not missing:
-        await send_song(context.bot, user.id, code)
-    else:
-        await update.message.reply_text(
-            ap.get_setting("join_text", ap.DEFAULT_JOIN),
-            reply_markup=ap.join_keyboard(code, missing, extras),
-        )
+    await deliver(update, context, code)
 
 
 async def check_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -138,7 +154,27 @@ async def check_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
 
-# ---------- ادمین: آپلود آهنگ + دمو ----------
+async def vote_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    try:
+        _, code, val = q.data.split(":")
+        val = int(val)
+    except ValueError:
+        await q.answer()
+        return
+    if val == 0:
+        d = ap.scalar("SELECT downloads FROM songs WHERE code=?", (code,))
+        await q.answer(f"📥 {d} بار دانلود شده")
+        return
+    res = ap.vote(code, q.from_user.id, val)
+    await q.answer("✅ نظرت ثبت شد" if res else "نظرت پاک شد")
+    try:
+        await q.message.edit_reply_markup(ap.vote_keyboard(code))
+    except Exception:
+        pass
+
+
+# ---------- ادمین: آپلود آهنگ (کد) + دمو ----------
 async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     media = msg.audio or msg.voice or msg.document
@@ -150,15 +186,16 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     me = await context.bot.get_me()
     pending = context.user_data.get("pending")
 
-    if pending:
+    if pending:  # مرحله‌ی دمو
         code, title = pending
         main = ap.get_main_channel()
         if not main:
             await msg.reply_text("اول از /admin یه کانال اضافه کن تا دمو توش پست بشه.")
             return
+        num = (ap.get_song_full(code) or (None, None, None, None))[3]
         link = f"https://t.me/{me.username}?start={code}"
         kb = demo_keyboard(link, title, main)
-        caption = demo_caption(title)
+        caption = demo_caption(title, num)
         target = main[0]
         try:
             if msg.voice:
@@ -185,21 +222,34 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     code = ap.add_song(media.file_id, title)
     context.user_data["pending"] = (code, title)
-    link = f"https://t.me/{me.username}?start={code}"
+    context.user_data["await"] = "song_num"  # کد آهنگ رو حتماً می‌پرسه
+    context.user_data["num_for"] = code
+    nxt = ap.next_num()
+    kb = None
+    if nxt:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ استفاده از کد {nxt}", callback_data=f"a:num:{nxt}")]])
     await msg.reply_text(
-        f"✅ آهنگ کامل ذخیره شد: {title}\n\n"
-        f"🔗 {link}\n\n"
-        "حالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n"
-        "اگه نمی‌خوای دمو بذاری: /cancel"
+        f"✅ آهنگ کامل ذخیره شد: {title}\n\n🔢 کد این آهنگ چنده؟ عدد رو بفرست.\n(/cancel برای لغو)",
+        reply_markup=kb,
     )
 
 
-async def admin_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not ap.is_admin(update.effective_user.id):
+async def private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    user = update.effective_user
+    admin = ap.is_admin(user.id)
+    if admin:
+        if await ap.handle_input(update, context):  # ورودی پنل / کد آهنگ
+            return
+        if not msg.text:
+            await handle_audio(update, context)
+            return
+    if not msg.text or admin:
         return
-    if await ap.handle_input(update, context):  # ورودی پنل (کانال، ربات، ادمین، ...)
+    if ap.is_banned(user.id):
+        await msg.reply_text("⛔️ دسترسی شما به ربات مسدود شده.")
         return
-    await handle_audio(update, context)
+    await msg.reply_text(ap.get_setting("welcome_text", ap.DEFAULT_WELCOME))
 
 
 async def post_init(app: Application):
@@ -216,7 +266,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
     ap.register(app)
     app.add_handler(CallbackQueryHandler(check_cb, pattern=r"^check:"))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, admin_message))
+    app.add_handler(CallbackQueryHandler(vote_cb, pattern=r"^v:"))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, private_message))
     app.run_polling()
 
 
