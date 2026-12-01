@@ -117,8 +117,8 @@ def demo_keyboard(code, bot_username):
 # ---------- کاربر ----------
 async def deliver(update: Update, context: ContextTypes.DEFAULT_TYPE, code):
     user = update.effective_user
-    missing, extras = await ap.check_requirements(context.bot, user.id, ap.song_channel(code))
-    if not missing:
+    missing, extras, _keys = await ap.check_requirements(context.bot, user.id, ap.song_channel(code))
+    if not missing and not extras:
         await send_song(context.bot, user.id, code)
     else:
         await update.message.reply_text(
@@ -155,7 +155,9 @@ async def check_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("⛔️ دسترسی شما مسدوده", show_alert=True)
         return
     code = q.data.split(":", 1)[1]
-    missing, extras = await ap.check_requirements(context.bot, uid, ap.song_channel(code))
+    missing, extras, keys = await ap.check_requirements(context.bot, uid, ap.song_channel(code))
+    if keys:  # اسپانسرهای فقط‌لینک: کاربر دیدشون و ادامه زد
+        ap.sponsor_ack(uid, keys)
     if not missing:
         await q.answer("✅ عضویتت تایید شد")
         await q.message.delete()
@@ -163,7 +165,7 @@ async def check_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await q.answer(f"❌ هنوز {len(missing)} مورد مونده!", show_alert=True)
         try:
-            await q.message.edit_reply_markup(ap.join_keyboard(code, missing, extras))
+            await q.message.edit_reply_markup(ap.join_keyboard(code, missing))
         except Exception:
             pass
 
