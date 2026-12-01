@@ -73,6 +73,10 @@ def init_db():
             code TEXT, user_id INTEGER, value INTEGER, PRIMARY KEY (code, user_id))""",
         """CREATE TABLE IF NOT EXISTS admin_channels (
             user_id INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, chat_id))""",
+        """CREATE TABLE IF NOT EXISTS sponsor_channels (
+            chat_id INTEGER PRIMARY KEY, title TEXT, username TEXT, link TEXT, scope INTEGER)""",
+        """CREATE TABLE IF NOT EXISTS sponsor_ack (
+            user_id INTEGER, key TEXT, PRIMARY KEY (user_id, key))""",
         """CREATE TABLE IF NOT EXISTS reactions (
             code TEXT, user_id INTEGER, emoji TEXT, PRIMARY KEY (code, user_id, emoji))""",
     ]
@@ -354,6 +358,42 @@ def cycle_bot_scope(username):
     query("UPDATE bots SET chat_id=? WHERE username=?", (nxt, username), None)
 
 
+def list_sponsor_channels():
+    return query("SELECT chat_id, title, username, link, scope FROM sponsor_channels ORDER BY rowid")
+
+
+def add_sponsor_channel(chat_id, title, username, link):
+    query(
+        """INSERT INTO sponsor_channels (chat_id, title, username, link, scope) VALUES (?,?,?,?,NULL)
+           ON CONFLICT(chat_id) DO UPDATE SET
+             title=excluded.title, username=excluded.username, link=excluded.link""",
+        (chat_id, title, username, link),
+        None,
+    )
+
+
+def del_sponsor_channel(chat_id):
+    query("DELETE FROM sponsor_channels WHERE chat_id=?", (chat_id,), None)
+    query("DELETE FROM sponsor_ack WHERE key=?", (f"c:{chat_id}",), None)
+
+
+def cycle_sponsor_scope(chat_id):
+    ids = [None] + [c[0] for c in list_channels()]
+    row = query("SELECT scope FROM sponsor_channels WHERE chat_id=?", (chat_id,), "one")
+    cur = row[0] if row else None
+    nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else None
+    query("UPDATE sponsor_channels SET scope=? WHERE chat_id=?", (nxt, chat_id), None)
+
+
+def sponsor_ack(uid, keys):
+    for k in keys:
+        query("INSERT OR IGNORE INTO sponsor_ack (user_id, key) VALUES (?,?)", (uid, k), None)
+
+
+def is_acked(uid, key):
+    return query("SELECT 1 FROM sponsor_ack WHERE user_id=? AND key=?", (uid, key), "one") is not None
+
+
 def add_bot(username, title, token, link):
     query(
         """INSERT INTO bots (username, title, token, link) VALUES (?,?,?,?)
@@ -366,6 +406,7 @@ def add_bot(username, title, token, link):
 
 def del_bot(username):
     query("DELETE FROM bots WHERE username=?", (username,), None)
+    query("DELETE FROM sponsor_ack WHERE key=?", (f"b:{username}",), None)
 
 
 # --- ادمین‌ها ---
@@ -482,6 +523,24 @@ async def resolve_channel(bot, ref):
     return chat.id, chat.title, chat.username, link
 
 
+async def resolve_sponsor(bot, ref):
+    """کانال اسپانسر (ربات لازم نیست ادمینش باشه). -> (chat_id, title, username, link, verified)"""
+    chat = await bot.get_chat(ref)
+    if chat.type not in ("channel", "supergroup"):
+        raise ValueError("این یه کانال یا سوپرگروه نیست.")
+    verified = await bot_is_admin(bot, chat.id)
+    if chat.username:
+        link = f"https://t.me/{chat.username}"
+    elif verified:
+        try:
+            link = await bot.export_chat_invite_link(chat.id)
+        except Exception:
+            raise ValueError("لینک دعوت کانال ساخته نشد. به ربات دسترسی «دعوت کاربران با لینک» بده.")
+    else:
+        raise ValueError("این کانال خصوصیه. برای ثبتش ربات باید ادمین اون کانال باشه تا لینک دعوت بسازه.")
+    return chat.id, chat.title, chat.username, link, verified
+
+
 async def seed_channels(bot, refs):
     """کانال‌های اولیه (فقط وقتی جدول خالیه)."""
     if scalar("SELECT COUNT(*) FROM channels") or not refs:
@@ -536,27 +595,56 @@ async def _bot_started(token, user_id):
         return False
 
 
+async def _is_member_soft(bot, chat_id, user_id):
+    """True/False، یا None اگه ربات نتونه چک کنه (مثلاً ادمین اون کانال نیست)."""
+    try:
+        m = await bot.get_chat_member(chat_id, user_id)
+    except Exception as e:
+        log.info("sponsor check unavailable for %s: %s", chat_id, e)
+        return None
+    return m.status in (
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.OWNER,
+    ) or (m.status == ChatMemberStatus.RESTRICTED and m.is_member)
+
+
+def _in_scope(scope, channel_id):
+    return scope is None or channel_id is None or scope == channel_id
+
+
 async def check_requirements(bot, user_id, channel_id=None):
-    """عضویت لازم برای آهنگِ یه کانال. channel_id=None یعنی همه‌ی کانال‌ها.
-    خروجی: (missing, extras) — هر کدوم لیست (متن دکمه, لینک)."""
+    """عضویت لازم برای آهنگِ یه کانال (channel_id=None یعنی همه‌ی کانال‌ها) + اسپانسرها.
+    خروجی: (missing, extras, ack_keys)
+      missing: چیزهایی که تایید می‌شن و کاربر هنوز انجام نداده (مانع دریافت)
+      extras:  اسپانسرهای فقط‌لینک که کاربر هنوز ندیده (یه بار نشون داده می‌شن)
+      ack_keys: کلید همون extras (بعد از «عضو شدم» ثبت می‌شن)"""
     if not force_on():
-        return [], []
-    missing, extras = [], []
+        return [], [], []
+    missing, extras, keys = [], [], []
     chans = [c for c in list_channels() if channel_id is None or c[0] == channel_id]
     for chat_id, title, _u, link, _m in chans:
         if not await _is_member(bot, chat_id, user_id):
             missing.append((f"📢 {short(title)}", link))
-    for _uname, title, token, link, scope in list_bots_scoped():
-        if scope is not None and channel_id is not None and scope != channel_id:
+    for chat_id, title, _u, link, scope in list_sponsor_channels():
+        if not _in_scope(scope, channel_id):
+            continue
+        r = await _is_member_soft(bot, chat_id, user_id)
+        if r is False:
+            missing.append((f"🎁 {short(title)}", link))
+        elif r is None and not is_acked(user_id, f"c:{chat_id}"):
+            extras.append((f"🎁 {short(title)} (اختیاری)", link))
+            keys.append(f"c:{chat_id}")
+    for uname, title, token, link, scope in list_bots_scoped():
+        if not _in_scope(scope, channel_id):
             continue
         if token:
             if not await _bot_started(token, user_id):
                 missing.append((f"🤖 {short(title)} (استارت بزن)", link))
-        else:
+        elif not is_acked(user_id, f"b:{uname}"):
             extras.append((f"🤖 {short(title)} (اختیاری)", link))
-    if not missing:
-        return [], []
-    return missing, extras
+            keys.append(f"b:{uname}")
+    return missing, extras, keys
 
 
 def join_keyboard(code, missing, extras=()):
@@ -579,7 +667,7 @@ def get_stats():
         "d24": scalar("SELECT COUNT(*) FROM downloads WHERE ts>=?", (day,)),
         "d7": scalar("SELECT COUNT(*) FROM downloads WHERE ts>=?", (week,)),
         "channels": scalar("SELECT COUNT(*) FROM channels"),
-        "bots": scalar("SELECT COUNT(*) FROM bots"),
+        "bots": scalar("SELECT COUNT(*) FROM bots") + scalar("SELECT COUNT(*) FROM sponsor_channels"),
         "banned": scalar("SELECT COUNT(*) FROM banned"),
     }
 
@@ -592,7 +680,7 @@ def dashboard_text():
         f"👥 کاربران: {s['users']}  (۲۴ساعت: +{s['u24']} | ۷روز: +{s['u7']})\n"
         f"🟢 فعال ۷ روز اخیر: {s['act7']}\n"
         f"🎵 آهنگ‌ها: {s['songs']} — دانلود: {s['dl']} (۲۴ساعت: {s['d24']})\n"
-        f"📢 کانال‌ها: {s['channels']} | 🤖 ربات‌ها: {s['bots']} | 🚫 مسدود: {s['banned']}\n"
+        f"📢 کانال‌ها: {s['channels']} | 🎁 اسپانسرها: {s['bots']} | 🚫 مسدود: {s['banned']}\n"
         f"🔒 عضویت اجباری: {on}"
     )
 
@@ -622,7 +710,7 @@ def dashboard_kb(uid):
             ]
         )
     rows = [
-        [btn("📢 کانال‌ها", "a:ch"), btn("🤖 ربات‌ها", "a:bt")],
+        [btn("📢 کانال‌ها", "a:ch"), btn("🎁 اسپانسرها", "a:bt")],
         [btn("🎵 آهنگ‌ها", "a:sg:0"), btn("📊 آمار", "a:st")],
         [btn("📣 ارسال همگانی", "a:bc"), btn("🚫 مسدودی‌ها", "a:bn")],
         [btn("⚙️ تنظیمات", "a:se")],
@@ -677,29 +765,45 @@ async def r_channels(q, context):
 
 
 async def r_bots(q, context):
-    rows = list_bots_scoped()
     lines = [
-        "🤖 ربات‌های عضویت اجباری\n",
-        "🎯 محدوده = این ربات برای آهنگ‌های کدوم کانال اجباریه (با دکمه عوضش کن).",
-        "✅ تایید واقعی = توکن ربات ثبت شده و استارت کاربر واقعاً چک می‌شه (اجباری).",
-        "🔗 فقط لینک = فقط به کاربر نشون داده می‌شه و اجباری نیست.\n",
+        "🎁 اسپانسرها (کانال و ربات)\n",
+        "کاربر قبل از گرفتن آهنگ باید عضو این کانال‌ها بشه و این ربات‌ها رو استارت کنه.",
+        "✅ تایید واقعی = ربات ادمین کانال بوده (یا توکن ربات ثبت شده) و اجباریه.",
+        "🔗 فقط لینک = یه بار نشون داده می‌شه ولی تایید نمی‌شه.",
+        "🎯 محدوده = برای آهنگ‌های کدوم کانالِ تو معتبره (با دکمه عوضش کن).\n",
     ]
     kb = []
-    if not rows:
-        lines.append("هنوز رباتی اضافه نشده.")
-    for username, title, token, _link, scope in rows:
-        sc = "همه‌ی کانال‌ها"
-        if scope is not None:
-            ch = get_channel(scope)
-            sc = short(ch[1], 18) if ch else "؟"
-        lines.append(f"{'✅' if token else '🔗'} @{username} — 🎯 {sc}")
+
+    def scope_label(scope):
+        if scope is None:
+            return "همه‌ی کانال‌ها"
+        ch = get_channel(scope)
+        return short(ch[1], 18) if ch else "؟"
+
+    sps = list_sponsor_channels()
+    bts = list_bots_scoped()
+    if not sps and not bts:
+        lines.append("هنوز اسپانسری اضافه نشده.")
+    for chat_id, title, username, _link, scope in sps:
+        ok = await bot_is_admin(context.bot, chat_id)
+        sc = scope_label(scope)
+        lines.append(f"📢 {title} {'✅' if ok else '🔗'} — 🎯 {sc}")
+        kb.append(
+            [
+                btn(f"🎯 {short(sc, 14)}", f"a:spsc:{chat_id}"),
+                btn(f"🗑 {short(title, 16)}", f"a:spdel:{chat_id}"),
+            ]
+        )
+    for username, title, token, _link, scope in bts:
+        sc = scope_label(scope)
+        lines.append(f"🤖 @{username} {'✅' if token else '🔗'} — 🎯 {sc}")
         kb.append(
             [
                 btn(f"🎯 {short(sc, 14)}", f"a:btsc:{username}"),
                 btn(f"🗑 @{short(username, 16)}", f"a:btdel:{username}"),
             ]
         )
-    kb.append([btn("➕ افزودن ربات", "a:btadd")])
+    kb.append([btn("➕ کانال اسپانسر", "a:spadd"), btn("➕ ربات اسپانسر", "a:btadd")])
     kb.append([btn("🔙 برگشت", "a:home")])
     await edit(q, "\n".join(lines), InlineKeyboardMarkup(kb))
 
@@ -874,7 +978,7 @@ async def r_admins(q, context):
 OWNER_ONLY = {"ad", "adadd", "addel", "bk"}
 # کارهایی که ادمین عادی (محدود به کانال خودش) می‌تونه انجام بده
 SCOPED_OK = {"home", "sg", "sd", "ss", "sx", "sy", "sn", "num", "uch", "st"}
-OWNER_STATES = {"add_channel", "add_bot", "add_admin", "ban_user", "edit_welcome", "edit_join", "broadcast"}
+OWNER_STATES = {"add_channel", "add_sponsor", "add_bot", "add_admin", "ban_user", "edit_welcome", "edit_join", "broadcast"}
 
 
 async def admin_cmd(update, context):
@@ -956,6 +1060,22 @@ async def admin_cb(update, context):
             "تلگرام اجازه‌ی چک کردن نمی‌ده، پس فقط به‌صورت اختیاری نشون داده می‌شه.",
             back_kb("a:bt"),
         )
+    elif act == "spadd":
+        _ask(context, "add_sponsor")
+        await edit(
+            q,
+            "کانال اسپانسر رو معرفی کن:\n• یوزرنیم (مثل @sponsor)\n• یا آیدی عددی\n"
+            "• یا یه پیام از اون کانال فوروارد کن\n\n"
+            "اگه ربات رو تو اون کانال ادمین کنن، عضویت واقعاً چک می‌شه و اجباری می‌شه؛ "
+            "وگرنه فقط یه بار لینکش به کاربر نشون داده می‌شه.",
+            back_kb("a:bt"),
+        )
+    elif act == "spdel":
+        del_sponsor_channel(int(arg))
+        await r_bots(q, context)
+    elif act == "spsc":
+        cycle_sponsor_scope(int(arg))
+        await r_bots(q, context)
     elif act == "btsc":
         cycle_bot_scope(arg)
         await r_bots(q, context)
@@ -1147,6 +1267,48 @@ async def h_add_channel(update, context):
     add_channel(*data)
     context.user_data.pop("await", None)
     await msg.reply_text(f"✅ کانال «{data[1]}» اضافه شد.", reply_markup=back_kb("a:ch"))
+
+
+async def h_add_sponsor(update, context):
+    msg = update.message
+    ref = None
+    origin = _forwarded(msg)
+    if origin is not None:
+        ch = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        if ch:
+            ref = ch.id
+    if ref is None and msg.text:
+        t = msg.text.strip()
+        if "t.me/+" in t or "joinchat" in t:
+            await msg.reply_text("لینک دعوت خصوصی کافی نیست. یه پیام از اون کانال فوروارد کن.")
+            return
+        m = re.search(r"(?:t\.me/|@)([A-Za-z0-9_]{4,})", t)
+        if m:
+            ref = "@" + m.group(1)
+        elif re.fullmatch(r"-?\d{5,}", t):
+            ref = int(t)
+        elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", t):
+            ref = "@" + t
+    if ref is None:
+        await msg.reply_text("ورودی نامعتبره. یوزرنیم، آیدی عددی یا پیام فوروارد شده بفرست. (/cancel برای لغو)")
+        return
+    try:
+        chat_id, title, username, link, verified = await resolve_sponsor(context.bot, ref)
+    except ValueError as e:
+        await msg.reply_text(f"❌ {e}")
+        return
+    except Exception as e:
+        await msg.reply_text(f"❌ کانال پیدا نشد: {e}")
+        return
+    add_sponsor_channel(chat_id, title, username, link)
+    context.user_data.pop("await", None)
+    state = (
+        "✅ تایید واقعی: عضویت چک می‌شه و اجباریه."
+        if verified
+        else "🔗 فقط لینک: ربات ادمین اون کانال نیست، پس فقط یه بار لینکش نشون داده می‌شه. "
+        "اگه ربات رو اونجا ادمین کنن اجباری می‌شه."
+    )
+    await msg.reply_text(f"🎁 کانال اسپانسر «{title}» اضافه شد.\n{state}", reply_markup=back_kb("a:bt"))
 
 
 async def h_add_bot(update, context):
@@ -1363,6 +1525,8 @@ async def handle_input(update, context):
         return False
     if w == "add_channel":
         await h_add_channel(update, context)
+    elif w == "add_sponsor":
+        await h_add_sponsor(update, context)
     elif w == "add_bot":
         await h_add_bot(update, context)
     elif w == "add_admin":
