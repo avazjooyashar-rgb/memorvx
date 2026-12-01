@@ -71,13 +71,24 @@ def init_db():
         """CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""",
         """CREATE TABLE IF NOT EXISTS votes (
             code TEXT, user_id INTEGER, value INTEGER, PRIMARY KEY (code, user_id))""",
+        """CREATE TABLE IF NOT EXISTS admin_channels (
+            user_id INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, chat_id))""",
+        """CREATE TABLE IF NOT EXISTS reactions (
+            code TEXT, user_id INTEGER, emoji TEXT, PRIMARY KEY (code, user_id, emoji))""",
     ]
     for st in stmts:
         query(st, fetch=None)
     cols = [r[1] for r in query("PRAGMA table_info(songs)")]
     if "num" not in cols:
         query("ALTER TABLE songs ADD COLUMN num INTEGER", fetch=None)
-    query("CREATE UNIQUE INDEX IF NOT EXISTS idx_songs_num ON songs(num)", fetch=None)
+    if "channel_id" not in cols:
+        query("ALTER TABLE songs ADD COLUMN channel_id INTEGER", fetch=None)
+    bcols = [r[1] for r in query("PRAGMA table_info(bots)")]
+    if "chat_id" not in bcols:
+        query("ALTER TABLE bots ADD COLUMN chat_id INTEGER", fetch=None)
+    query("DROP INDEX IF EXISTS idx_songs_num", fetch=None)
+    query("CREATE UNIQUE INDEX IF NOT EXISTS idx_songs_chan_num ON songs(channel_id, num)", fetch=None)
+    backfill_song_channels()
 
 
 # --- تنظیمات ---
@@ -104,10 +115,33 @@ def force_on():
 
 
 # --- آهنگ‌ها ---
-def add_song(file_id, title):
+def add_song(file_id, title, channel_id=None):
     code = secrets.token_urlsafe(6)
-    query("INSERT INTO songs (code, file_id, title) VALUES (?,?,?)", (code, file_id, title), None)
+    query(
+        "INSERT INTO songs (code, file_id, title, channel_id) VALUES (?,?,?,?)",
+        (code, file_id, title, channel_id),
+        None,
+    )
     return code
+
+
+def song_channel(code):
+    row = query("SELECT channel_id FROM songs WHERE code=?", (code,), "one")
+    return row[0] if row else None
+
+
+def set_song_channel(code, chat_id):
+    query("UPDATE songs SET channel_id=? WHERE code=?", (chat_id, code), None)
+
+
+def backfill_song_channels():
+    """آهنگ‌های قدیمی (بدون کانال) به کانال اصلی وصل می‌شن."""
+    query(
+        "UPDATE songs SET channel_id=(SELECT chat_id FROM channels WHERE is_main=1 LIMIT 1) "
+        "WHERE channel_id IS NULL",
+        (),
+        None,
+    )
 
 
 def get_song(code):
@@ -115,7 +149,7 @@ def get_song(code):
 
 
 def get_song_full(code):
-    return query("SELECT code, title, downloads, num FROM songs WHERE code=?", (code,), "one")
+    return query("SELECT code, title, downloads, num, channel_id FROM songs WHERE code=?", (code,), "one")
 
 
 _DIG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -125,8 +159,8 @@ def norm_digits(text):
     return (text or "").translate(_DIG)
 
 
-def next_num():
-    m = scalar("SELECT MAX(num) FROM songs")
+def next_num(channel_id=None):
+    m = scalar("SELECT MAX(num) FROM songs WHERE channel_id IS ?", (channel_id,))
     return m + 1 if m else None
 
 
@@ -136,11 +170,33 @@ def code_by_num(n):
 
 
 def set_song_num(code, n):
-    owner = query("SELECT code FROM songs WHERE num=?", (n,), "one")
+    owner = query(
+        "SELECT code FROM songs WHERE num=? AND channel_id IS ?", (n, song_channel(code)), "one"
+    )
     if owner and owner[0] != code:
         return False
     query("UPDATE songs SET num=? WHERE code=?", (n, code), None)
     return True
+
+
+REACTIONS = ["❤️", "🔥", "👍", "😍", "👎"]
+
+
+def toggle_reaction(code, uid, idx):
+    e = REACTIONS[idx]
+    has = query(
+        "SELECT 1 FROM reactions WHERE code=? AND user_id=? AND emoji=?", (code, uid, e), "one"
+    )
+    if has:
+        query("DELETE FROM reactions WHERE code=? AND user_id=? AND emoji=?", (code, uid, e), None)
+        return False
+    query("INSERT INTO reactions (code, user_id, emoji) VALUES (?,?,?)", (code, uid, e), None)
+    return True
+
+
+def reaction_counts(code):
+    rows = dict(query("SELECT emoji, COUNT(*) FROM reactions WHERE code=? GROUP BY emoji", (code,)))
+    return {i: rows.get(e, 0) for i, e in enumerate(REACTIONS)}
 
 
 def vote(code, uid, val):
@@ -180,13 +236,33 @@ def inc_download(code, user_id):
 def delete_song(code):
     query("DELETE FROM songs WHERE code=?", (code,), None)
     query("DELETE FROM votes WHERE code=?", (code,), None)
+    query("DELETE FROM reactions WHERE code=?", (code,), None)
 
 
-def list_songs(page):
+def _in(ids):
+    return ",".join("?" * len(ids))
+
+
+def list_songs(page, ids=None):
+    """ids=None یعنی همه؛ وگرنه فقط آهنگ‌های اون کانال‌ها."""
+    if ids is None:
+        where, params = "", ()
+    elif not ids:
+        return []
+    else:
+        where, params = f"WHERE channel_id IN ({_in(ids)})", tuple(ids)
     return query(
-        "SELECT code, title, downloads, num FROM songs ORDER BY rowid DESC LIMIT ? OFFSET ?",
-        (PER_PAGE, page * PER_PAGE),
+        f"SELECT code, title, downloads, num FROM songs {where} ORDER BY rowid DESC LIMIT ? OFFSET ?",
+        params + (PER_PAGE, page * PER_PAGE),
     )
+
+
+def count_songs(ids=None):
+    if ids is None:
+        return scalar("SELECT COUNT(*) FROM songs")
+    if not ids:
+        return 0
+    return scalar(f"SELECT COUNT(*) FROM songs WHERE channel_id IN ({_in(ids)})", tuple(ids))
 
 
 # --- کاربران / مسدودی ---
@@ -226,6 +302,14 @@ def get_main_channel():
     return rows[0] if rows else None
 
 
+def get_channel(chat_id):
+    return query(
+        "SELECT chat_id, title, username, link, is_main FROM channels WHERE chat_id=?",
+        (chat_id,),
+        "one",
+    )
+
+
 def add_channel(chat_id, title, username, link):
     has_main = query("SELECT 1 FROM channels WHERE is_main=1", (), "one")
     query(
@@ -239,6 +323,7 @@ def add_channel(chat_id, title, username, link):
 
 def del_channel(chat_id):
     query("DELETE FROM channels WHERE chat_id=?", (chat_id,), None)
+    query("DELETE FROM admin_channels WHERE chat_id=?", (chat_id,), None)
     if not query("SELECT 1 FROM channels WHERE is_main=1", (), "one"):
         query(
             "UPDATE channels SET is_main=1 WHERE chat_id=(SELECT chat_id FROM channels LIMIT 1)",
@@ -255,6 +340,18 @@ def set_main_channel(chat_id):
 # --- ربات‌ها ---
 def list_bots():
     return query("SELECT username, title, token, link FROM bots ORDER BY rowid")
+
+
+def list_bots_scoped():
+    return query("SELECT username, title, token, link, chat_id FROM bots ORDER BY rowid")
+
+
+def cycle_bot_scope(username):
+    ids = [None] + [c[0] for c in list_channels()]
+    row = query("SELECT chat_id FROM bots WHERE username=?", (username,), "one")
+    cur = row[0] if row else None
+    nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else None
+    query("UPDATE bots SET chat_id=? WHERE username=?", (nxt, username), None)
 
 
 def add_bot(username, title, token, link):
@@ -287,10 +384,45 @@ def add_admin(uid, name):
 
 def del_admin(uid):
     query("DELETE FROM admins WHERE user_id=?", (uid,), None)
+    query("DELETE FROM admin_channels WHERE user_id=?", (uid,), None)
+
+
+def assigned_channels(uid):
+    return [r[0] for r in query("SELECT chat_id FROM admin_channels WHERE user_id=?", (uid,))]
+
+
+def toggle_admin_channel(uid, chat_id):
+    if chat_id in assigned_channels(uid):
+        query("DELETE FROM admin_channels WHERE user_id=? AND chat_id=?", (uid, chat_id), None)
+    else:
+        query("INSERT INTO admin_channels (user_id, chat_id) VALUES (?,?)", (uid, chat_id), None)
 
 
 def is_owner(uid):
     return uid in OWNERS
+
+
+def admin_chat_ids(uid):
+    """کانال‌هایی که این ادمین اجازه‌ی کار روشون رو داره (مالک: همه)."""
+    if is_owner(uid):
+        return [c[0] for c in list_channels()]
+    return assigned_channels(uid)
+
+
+def channels_for(uid):
+    ids = set(admin_chat_ids(uid))
+    return [c for c in list_channels() if c[0] in ids]
+
+
+def can_channel(uid, chat_id):
+    return is_owner(uid) or chat_id in assigned_channels(uid)
+
+
+def can_song(uid, code):
+    if is_owner(uid):
+        return True
+    ch = song_channel(code)
+    return ch is not None and ch in assigned_channels(uid)
 
 
 def is_admin(uid):
@@ -313,12 +445,16 @@ def back_kb(target="a:home"):
     return InlineKeyboardMarkup([[btn("🔙 برگشت", target)]])
 
 
-def main_tag():
-    ch = get_main_channel()
+def channel_tag(chat_id=None):
+    ch = get_channel(chat_id) if chat_id else get_main_channel()
     if not ch:
         return ""
     _, title, username, _, _ = ch
     return f"@{username}" if username else (title or "")
+
+
+def main_tag():
+    return channel_tag(None)
 
 
 async def bot_is_admin(bot, chat_id):
@@ -349,6 +485,7 @@ async def resolve_channel(bot, ref):
 async def seed_channels(bot, refs):
     """کانال‌های اولیه (فقط وقتی جدول خالیه)."""
     if scalar("SELECT COUNT(*) FROM channels") or not refs:
+        backfill_song_channels()
         return
     for ref in refs:
         try:
@@ -357,6 +494,7 @@ async def seed_channels(bot, refs):
             log.info("seed channel added: %s", ref)
         except Exception as e:
             log.warning("seed channel %s failed: %s", ref, e)
+    backfill_song_channels()
 
 
 # ====================== عضویت اجباری (کانال + ربات) ======================
@@ -398,16 +536,19 @@ async def _bot_started(token, user_id):
         return False
 
 
-async def check_requirements(bot, user_id):
-    """خروجی: (missing, extras) — هر کدوم لیست (متن دکمه, لینک).
-    اگه چیزی کم نباشه هر دو خالی‌ان."""
+async def check_requirements(bot, user_id, channel_id=None):
+    """عضویت لازم برای آهنگِ یه کانال. channel_id=None یعنی همه‌ی کانال‌ها.
+    خروجی: (missing, extras) — هر کدوم لیست (متن دکمه, لینک)."""
     if not force_on():
         return [], []
     missing, extras = [], []
-    for chat_id, title, _u, link, _m in list_channels():
+    chans = [c for c in list_channels() if channel_id is None or c[0] == channel_id]
+    for chat_id, title, _u, link, _m in chans:
         if not await _is_member(bot, chat_id, user_id):
             missing.append((f"📢 {short(title)}", link))
-    for _uname, title, token, link in list_bots():
+    for _uname, title, token, link, scope in list_bots_scoped():
+        if scope is not None and channel_id is not None and scope != channel_id:
+            continue
         if token:
             if not await _bot_started(token, user_id):
                 missing.append((f"🤖 {short(title)} (استارت بزن)", link))
@@ -456,7 +597,30 @@ def dashboard_text():
     )
 
 
+def dashboard_text_for(uid):
+    if is_owner(uid):
+        return dashboard_text()
+    chans = channels_for(uid)
+    lines = ["🛠 پنل کانال شما\n"]
+    for chat_id, title, _u, _l, _m in chans:
+        n = scalar("SELECT COUNT(*) FROM songs WHERE channel_id=?", (chat_id,))
+        dl = scalar("SELECT COALESCE(SUM(downloads),0) FROM songs WHERE channel_id=?", (chat_id,))
+        lines.append(f"📢 {title}\n   🎵 {n} آهنگ · 📥 {dl} دانلود")
+    if not chans:
+        lines.append("هنوز کانالی بهت اختصاص داده نشده. به مالک ربات بگو.")
+    else:
+        lines.append("\nبرای آپلود آهنگ، mp3 کامل رو همین‌جا برای ربات بفرست.")
+    return "\n".join(lines)
+
+
 def dashboard_kb(uid):
+    if not is_owner(uid):
+        return InlineKeyboardMarkup(
+            [
+                [btn("🎵 آهنگ‌های من", "a:sg:0"), btn("📊 آمار من", "a:st")],
+                [btn("🔄 بروزرسانی", "a:home")],
+            ]
+        )
     rows = [
         [btn("📢 کانال‌ها", "a:ch"), btn("🤖 ربات‌ها", "a:bt")],
         [btn("🎵 آهنگ‌ها", "a:sg:0"), btn("📊 آمار", "a:st")],
@@ -481,19 +645,26 @@ async def edit(q, text, kb=None):
 
 
 async def r_home(q, context):
-    await edit(q, dashboard_text(), dashboard_kb(q.from_user.id))
+    await edit(q, dashboard_text_for(q.from_user.id), dashboard_kb(q.from_user.id))
 
 
 async def r_channels(q, context):
     rows = list_channels()
-    lines = ["📢 کانال‌های عضویت اجباری", "⭐ = کانال اصلی (دمو و اسم زیر آهنگ برای این کانال)\n"]
+    lines = [
+        "📢 کانال‌ها",
+        "هر آهنگ فقط عضویت کانال خودش رو می‌خواد و دموش تو همون کانال می‌ره.",
+        "⭐ = کانال پیش‌فرض\n",
+    ]
     kb = []
     if not rows:
         lines.append("هنوز کانالی اضافه نشده.")
     for chat_id, title, username, _link, is_main in rows:
         ok = await bot_is_admin(context.bot, chat_id)
         uname = f" (@{username})" if username else ""
-        lines.append(f"{'⭐ ' if is_main else ''}{title}{uname} {'✅' if ok else '⚠️ ربات ادمین نیست'}")
+        n_songs = scalar("SELECT COUNT(*) FROM songs WHERE channel_id=?", (chat_id,))
+        lines.append(
+            f"{'⭐ ' if is_main else ''}{title}{uname} {'✅' if ok else '⚠️ ربات ادمین نیست'} · 🎵 {n_songs}"
+        )
         kb.append(
             [
                 btn(f"⭐ {short(title, 18)}", f"a:chmain:{chat_id}"),
@@ -506,28 +677,40 @@ async def r_channels(q, context):
 
 
 async def r_bots(q, context):
-    rows = list_bots()
+    rows = list_bots_scoped()
     lines = [
         "🤖 ربات‌های عضویت اجباری\n",
+        "🎯 محدوده = این ربات برای آهنگ‌های کدوم کانال اجباریه (با دکمه عوضش کن).",
         "✅ تایید واقعی = توکن ربات ثبت شده و استارت کاربر واقعاً چک می‌شه (اجباری).",
         "🔗 فقط لینک = فقط به کاربر نشون داده می‌شه و اجباری نیست.\n",
     ]
     kb = []
     if not rows:
         lines.append("هنوز رباتی اضافه نشده.")
-    for username, title, token, _link in rows:
-        lines.append(f"{'✅' if token else '🔗'} @{username}")
-        kb.append([btn(f"🗑 حذف @{username}", f"a:btdel:{username}")])
+    for username, title, token, _link, scope in rows:
+        sc = "همه‌ی کانال‌ها"
+        if scope is not None:
+            ch = get_channel(scope)
+            sc = short(ch[1], 18) if ch else "؟"
+        lines.append(f"{'✅' if token else '🔗'} @{username} — 🎯 {sc}")
+        kb.append(
+            [
+                btn(f"🎯 {short(sc, 14)}", f"a:btsc:{username}"),
+                btn(f"🗑 @{short(username, 16)}", f"a:btdel:{username}"),
+            ]
+        )
     kb.append([btn("➕ افزودن ربات", "a:btadd")])
     kb.append([btn("🔙 برگشت", "a:home")])
     await edit(q, "\n".join(lines), InlineKeyboardMarkup(kb))
 
 
 async def r_songs(q, context, page):
-    total = scalar("SELECT COUNT(*) FROM songs")
+    uid = q.from_user.id
+    ids = None if is_owner(uid) else admin_chat_ids(uid)
+    total = count_songs(ids)
     pages = max(1, -(-total // PER_PAGE))
     page = max(0, min(page, pages - 1))
-    rows = list_songs(page)
+    rows = list_songs(page, ids)
     kb = [
         [btn(f"{'#' + str(n) + ' ' if n else ''}{short(t, 22)} · {d}", f"a:sd:{code}")]
         for code, t, d, n in rows
@@ -549,7 +732,10 @@ async def r_song(q, context, code):
     if not s:
         await edit(q, "این آهنگ پیدا نشد.", back_kb("a:sg:0"))
         return
-    code, title, d, num = s
+    code, title, d, num, ch_id = s
+    ch = get_channel(ch_id) if ch_id else None
+    counts = reaction_counts(code)
+    react_line = "  ".join(f"{e} {counts[i]}" for i, e in enumerate(REACTIONS))
     link = f"https://t.me/{context.bot.username}?start={code}"
     kb = InlineKeyboardMarkup(
         [
@@ -561,7 +747,8 @@ async def r_song(q, context, code):
     dislikes = scalar("SELECT COUNT(*) FROM votes WHERE code=? AND value=-1", (code,))
     await edit(
         q,
-        f"🎵 {title}\n\n🔢 کد: {num if num else 'ندارد'}\n📥 دانلود: {d}\n👍 {likes}  👎 {dislikes}\n\n🔗 لینک دکمه:\n{link}",
+        f"🎵 {title}\n\n📢 کانال: {ch[1] if ch else '—'}\n🔢 کد: {num if num else 'ندارد'}\n"
+        f"📥 دانلود: {d}\nبعد از دانلود: 👍 {likes}  👎 {dislikes}\nزیر پست: {react_line}\n\n🔗 لینک دکمه:\n{link}",
         kb,
     )
 
@@ -579,6 +766,32 @@ async def r_stats(q, context):
         "🏆 پردانلودترین‌ها:",
     ]
     lines += [f"{i}. {short(t, 30)} — {d}" for i, (t, d) in enumerate(top, 1)] or ["—"]
+    await edit(q, "\n".join(lines), back_kb())
+
+
+async def r_stats_scoped(q, context):
+    ids = tuple(admin_chat_ids(q.from_user.id))
+    if not ids:
+        await edit(q, "هنوز کانالی بهت اختصاص داده نشده.", back_kb())
+        return
+    ph, t = _in(ids), now()
+    songs = scalar(f"SELECT COUNT(*) FROM songs WHERE channel_id IN ({ph})", ids)
+    dl = scalar(f"SELECT COALESCE(SUM(downloads),0) FROM songs WHERE channel_id IN ({ph})", ids)
+    j = f"FROM downloads d JOIN songs s ON s.code=d.code WHERE s.channel_id IN ({ph}) AND d.ts>=?"
+    d24 = scalar(f"SELECT COUNT(*) {j}", ids + (t - 86400,))
+    d7 = scalar(f"SELECT COUNT(*) {j}", ids + (t - 7 * 86400,))
+    reacts = scalar(
+        f"SELECT COUNT(*) FROM reactions r JOIN songs s ON s.code=r.code WHERE s.channel_id IN ({ph})", ids
+    )
+    top = query(f"SELECT title, downloads FROM songs WHERE channel_id IN ({ph}) ORDER BY downloads DESC LIMIT 5", ids)
+    lines = [
+        "📊 آمار کانال شما\n",
+        f"🎵 آهنگ‌ها: {songs}",
+        f"📥 دانلود کل: {dl}  (۲۴ساعت: {d24} | ۷روز: {d7})",
+        f"🔥 ری‌اکشن‌های زیر پست‌ها: {reacts}\n",
+        "🏆 پردانلودترین‌ها:",
+    ]
+    lines += [f"{i}. {short(t_, 30)} — {d}" for i, (t_, d) in enumerate(top, 1)] or ["—"]
     await edit(q, "\n".join(lines), back_kb())
 
 
@@ -616,15 +829,42 @@ async def r_settings(q, context):
     await edit(q, text, kb)
 
 
+async def r_admin_channels(q, context, target):
+    mine = set(assigned_channels(target))
+    row = query("SELECT name FROM admins WHERE user_id=?", (target,), "one")
+    kb = [
+        [btn(f"{'✅' if c[0] in mine else '⬜'} {short(c[1], 26)}", f"a:adt:{target}:{c[0]}")]
+        for c in list_channels()
+    ]
+    kb.append([btn("🔙 برگشت", "a:ad")])
+    await edit(
+        q,
+        f"📢 کانال‌های {row[0] if row and row[0] else target}\n"
+        "با زدن هر کانال، دسترسی این ادمین بهش روشن/خاموش می‌شه:",
+        InlineKeyboardMarkup(kb),
+    )
+
+
 async def r_admins(q, context):
-    lines = ["👤 ادمین‌ها\n", "👑 مالک‌ها (قابل حذف نیستن):"]
+    lines = [
+        "👤 ادمین‌ها",
+        "هر ادمین فقط تو کانال‌هایی که بهش می‌دی می‌تونه آهنگ بذاره و آمارشون رو ببینه.\n",
+        "👑 مالک‌ها (همه‌جا دسترسی دارن، قابل حذف نیستن):",
+    ]
     lines += [f"• {uid}" for uid in sorted(OWNERS)]
     admins = list_admins()
     lines.append("\nادمین‌های اضافه:" if admins else "\nادمین اضافه‌ای نیست.")
     kb = []
-    for uid, name in admins:
-        lines.append(f"• {name or '-'} ({uid})")
-        kb.append([btn(f"🗑 حذف {short(name or str(uid), 20)}", f"a:addel:{uid}")])
+    chan_titles = {c[0]: c[1] for c in list_channels()}
+    for a_uid, name in admins:
+        mine = [short(chan_titles[c], 16) for c in assigned_channels(a_uid) if c in chan_titles]
+        lines.append(f"• {name or '-'} ({a_uid}) — 📢 {', '.join(mine) if mine else 'بدون کانال ⚠️'}")
+        kb.append(
+            [
+                btn(f"📢 کانال‌های {short(name or str(a_uid), 12)}", f"a:adc:{a_uid}"),
+                btn("🗑 حذف", f"a:addel:{a_uid}"),
+            ]
+        )
     kb.append([btn("➕ افزودن ادمین", "a:adadd")])
     kb.append([btn("🔙 برگشت", "a:home")])
     await edit(q, "\n".join(lines), InlineKeyboardMarkup(kb))
@@ -632,6 +872,9 @@ async def r_admins(q, context):
 
 # ====================== هندلرها ======================
 OWNER_ONLY = {"ad", "adadd", "addel", "bk"}
+# کارهایی که ادمین عادی (محدود به کانال خودش) می‌تونه انجام بده
+SCOPED_OK = {"home", "sg", "sd", "ss", "sx", "sy", "sn", "num", "uch", "st"}
+OWNER_STATES = {"add_channel", "add_bot", "add_admin", "ban_user", "edit_welcome", "edit_join", "broadcast"}
 
 
 async def admin_cmd(update, context):
@@ -639,7 +882,7 @@ async def admin_cmd(update, context):
     if not is_admin(uid):
         return
     context.user_data.pop("await", None)
-    await update.message.reply_text(dashboard_text(), reply_markup=dashboard_kb(uid))
+    await update.message.reply_text(dashboard_text_for(uid), reply_markup=dashboard_kb(uid))
 
 
 async def cancel_cmd(update, context):
@@ -665,8 +908,15 @@ async def admin_cb(update, context):
     parts = q.data.split(":")
     act = parts[1]
     arg = parts[2] if len(parts) > 2 else None
-    if act in OWNER_ONLY and not is_owner(uid):
+    arg2 = parts[3] if len(parts) > 3 else None
+    if not is_owner(uid) and act not in SCOPED_OK:
         await q.answer("فقط مالک دسترسی داره", show_alert=True)
+        return
+    if act in ("sd", "ss", "sx", "sy", "sn") and not can_song(uid, arg):
+        await q.answer("این آهنگ برای کانال تو نیست", show_alert=True)
+        return
+    if act == "uch" and not can_channel(uid, int(arg)):
+        await q.answer("این کانال برای تو نیست", show_alert=True)
         return
     await q.answer()
     if act not in ("bcok", "num"):
@@ -706,6 +956,18 @@ async def admin_cb(update, context):
             "تلگرام اجازه‌ی چک کردن نمی‌ده، پس فقط به‌صورت اختیاری نشون داده می‌شه.",
             back_kb("a:bt"),
         )
+    elif act == "btsc":
+        cycle_bot_scope(arg)
+        await r_bots(q, context)
+    elif act == "uch":
+        pend = context.user_data.get("pending")
+        if not pend:
+            await edit(q, "این مرحله منقضی شده. آهنگ رو دوباره بفرست.")
+            return
+        set_song_channel(pend[0], int(arg))
+        ch = get_channel(int(arg))
+        text, kb = num_prompt(context, pend[0])
+        await edit(q, f"📢 کانال: {ch[1] if ch else arg}\n\n{text}", kb)
     elif act == "btdel":
         row = query("SELECT token FROM bots WHERE username=?", (arg,), "one")
         if row and row[0]:
@@ -749,7 +1011,7 @@ async def admin_cb(update, context):
         await r_songs(q, context, 0)
     # --- آمار
     elif act == "st":
-        await r_stats(q, context)
+        await (r_stats if is_owner(uid) else r_stats_scoped)(q, context)
     # --- ارسال همگانی
     elif act == "bc":
         if context.application.bot_data.get("bc_running"):
@@ -817,6 +1079,11 @@ async def admin_cb(update, context):
             "آیدی عددی ادمین جدید رو بفرست یا یه پیام ازش فوروارد کن.\n(آیدی عددی رو از @userinfobot می‌گیره)",
             back_kb("a:ad"),
         )
+    elif act == "adc":
+        await r_admin_channels(q, context, int(arg))
+    elif act == "adt":
+        toggle_admin_channel(int(arg), int(arg2))
+        await r_admin_channels(q, context, int(arg))
     elif act == "addel":
         del_admin(int(arg))
         await r_admins(q, context)
@@ -943,7 +1210,12 @@ async def h_add_admin(update, context):
         return
     add_admin(new_id, name or "-")
     context.user_data.pop("await", None)
-    await msg.reply_text(f"✅ ادمین اضافه شد: {name or ''} ({new_id})", reply_markup=back_kb("a:ad"))
+    await msg.reply_text(
+        f"✅ ادمین اضافه شد: {name or ''} ({new_id})\nحالا تعیین کن تو کدوم کانال‌ها می‌تونه آهنگ بذاره 👇",
+        reply_markup=InlineKeyboardMarkup(
+            [[btn("📢 تعیین کانال‌ها", f"a:adc:{new_id}")], [btn("🔙 برگشت", "a:ad")]]
+        ),
+    )
 
 
 async def h_ban(update, context):
@@ -973,6 +1245,15 @@ async def h_ban(update, context):
     await msg.reply_text(f"🚫 کاربر {uid} مسدود شد.", reply_markup=back_kb("a:bn"))
 
 
+def num_prompt(context, code):
+    """سؤال کد آهنگ + دکمه‌ی پیشنهاد کد بعدی (برای همون کانال)."""
+    context.user_data["await"] = "song_num"
+    context.user_data["num_for"] = code
+    nxt = next_num(song_channel(code))
+    kb = InlineKeyboardMarkup([[btn(f"✅ استفاده از کد {nxt}", f"a:num:{nxt}")]]) if nxt else None
+    return "🔢 کد این آهنگ چنده؟ عدد رو بفرست.\n(/cancel برای لغو)", kb
+
+
 async def h_song_num(update, context, editing):
     msg = update.message
     code = context.user_data.get("num_for")
@@ -982,7 +1263,9 @@ async def h_song_num(update, context, editing):
         return
     n = int(t)
     if not set_song_num(code, n):
-        other = query("SELECT title FROM songs WHERE num=?", (n,), "one")
+        other = query(
+            "SELECT title FROM songs WHERE num=? AND channel_id IS ?", (n, song_channel(code)), "one"
+        )
         await msg.reply_text(f"❌ کد {n} برای «{other[0] if other else ''}» استفاده شده. یه عدد دیگه بفرست.")
         return
     context.user_data.pop("await", None)
@@ -1075,6 +1358,9 @@ async def handle_input(update, context):
     w = context.user_data.get("await")
     if not w:
         return False
+    if w in OWNER_STATES and not is_owner(update.effective_user.id):
+        context.user_data.pop("await", None)
+        return False
     if w == "add_channel":
         await h_add_channel(update, context)
     elif w == "add_bot":
@@ -1089,6 +1375,8 @@ async def handle_input(update, context):
         await h_text_setting(update, context, "join_text", w)
     elif w == "broadcast":
         await h_broadcast(update, context)
+    elif w == "song_chan":
+        await update.message.reply_text("کانال رو با دکمه‌های بالا انتخاب کن. (/cancel برای لغو)")
     elif w == "song_num":
         await h_song_num(update, context, editing=False)
     elif w == "edit_num":
