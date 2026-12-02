@@ -476,6 +476,54 @@ def short(text, n=28):
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+def clean_name(text):
+    """آیدی کانال‌ها، لینک‌ها و _ رو از اسم آهنگ پاک می‌کنه."""
+    t = re.sub(r"https?://\S+|t\.me/\S+|www\.\S+", " ", text or "")
+    t = re.sub(r"@\w+", " ", t)
+    t = t.replace("_", " ")
+    t = re.sub(r"\s+", " ", t).strip(" -–—|•·:،,")
+    return t
+
+
+def split_name(name, default_perf=""):
+    """«خواننده - اسم» -> (title, performer). بدون خط تیره: performer = پیش‌فرض (آیدی کانال)."""
+    if " - " in name:
+        perf, title = [x.strip() for x in name.split(" - ", 1)]
+        if perf and title:
+            return title, perf
+    return name.strip(), default_perf or ""
+
+
+async def retag_file(bot, chat_id, file_id, name, default_perf, duration=None, size=None, filename_hint=None):
+    """فایل رو دانلود و با اسم/خواننده‌ی جدید دوباره آپلود می‌کنه (تو چت chat_id).
+    خروجی: (file_id جدید یا None، پیام وضعیت)"""
+    title, perf = split_name(name, default_perf)
+    try:
+        if size and size > 20 * 1024 * 1024:
+            raise ValueError("فایل بزرگ‌تر از ۲۰ مگابایته")
+        f = await bot.get_file(file_id)
+        data = bytes(await f.download_as_bytearray())
+        ext = os.path.splitext(filename_hint or "")[1] or ".mp3"
+        fname = (re.sub(r'[\\/:*?"<>|]', "", name).strip()[:60] or "song") + ext
+        m = await bot.send_audio(
+            chat_id,
+            audio=data,
+            filename=fname,
+            title=title,
+            performer=perf or None,
+            duration=duration,
+            caption=f"🎵 {name}\n\n(نسخه‌ی ذخیره‌شده با اسم جدید)",
+        )
+        return m.audio.file_id, "✅ اسم داخل پلیر هم عوض شد."
+    except Exception as e:
+        log.warning("retag failed: %s", e)
+        return None, f"⚠️ اسم داخل پلیر عوض نشد ({e}). فقط اسم تو کپشن عوض شد."
+
+
+def update_song_file(code, file_id, title):
+    query("UPDATE songs SET file_id=?, title=? WHERE code=?", (file_id, title, code), None)
+
+
 def btn(text, data=None, url=None):
     if url:
         return InlineKeyboardButton(text, url=url)
@@ -838,13 +886,12 @@ async def r_song(q, context, code):
         return
     code, title, d, num, ch_id = s
     ch = get_channel(ch_id) if ch_id else None
-    counts = reaction_counts(code)
-    react_line = "  ".join(f"{e} {counts[i]}" for i, e in enumerate(REACTIONS))
     link = f"https://t.me/{context.bot.username}?start={code}"
     kb = InlineKeyboardMarkup(
         [
-            [btn("✏️ تغییر کد", f"a:sn:{code}"), btn("📤 ارسال برای من", f"a:ss:{code}")],
-            [btn("🗑 حذف", f"a:sx:{code}"), btn("🔙 برگشت", "a:sg:0")],
+            [btn("✏️ تغییر کد", f"a:sn:{code}"), btn("✏️ تغییر اسم", f"a:sm:{code}")],
+            [btn("📤 ارسال برای من", f"a:ss:{code}"), btn("🗑 حذف", f"a:sx:{code}")],
+            [btn("🔙 برگشت", "a:sg:0")],
         ]
     )
     likes = scalar("SELECT COUNT(*) FROM votes WHERE code=? AND value=1", (code,))
@@ -852,7 +899,7 @@ async def r_song(q, context, code):
     await edit(
         q,
         f"🎵 {title}\n\n📢 کانال: {ch[1] if ch else '—'}\n🔢 کد: {num if num else 'ندارد'}\n"
-        f"📥 دانلود: {d}\nبعد از دانلود: 👍 {likes}  👎 {dislikes}\nزیر پست: {react_line}\n\n🔗 لینک دکمه:\n{link}",
+        f"📥 دانلود: {d}\nبعد از دانلود: 👍 {likes}  👎 {dislikes}\n\n🔗 لینک دکمه:\n{link}",
         kb,
     )
 
@@ -884,15 +931,12 @@ async def r_stats_scoped(q, context):
     j = f"FROM downloads d JOIN songs s ON s.code=d.code WHERE s.channel_id IN ({ph}) AND d.ts>=?"
     d24 = scalar(f"SELECT COUNT(*) {j}", ids + (t - 86400,))
     d7 = scalar(f"SELECT COUNT(*) {j}", ids + (t - 7 * 86400,))
-    reacts = scalar(
-        f"SELECT COUNT(*) FROM reactions r JOIN songs s ON s.code=r.code WHERE s.channel_id IN ({ph})", ids
-    )
     top = query(f"SELECT title, downloads FROM songs WHERE channel_id IN ({ph}) ORDER BY downloads DESC LIMIT 5", ids)
     lines = [
         "📊 آمار کانال شما\n",
         f"🎵 آهنگ‌ها: {songs}",
         f"📥 دانلود کل: {dl}  (۲۴ساعت: {d24} | ۷روز: {d7})",
-        f"🔥 ری‌اکشن‌های زیر پست‌ها: {reacts}\n",
+        "",
         "🏆 پردانلودترین‌ها:",
     ]
     lines += [f"{i}. {short(t_, 30)} — {d}" for i, (t_, d) in enumerate(top, 1)] or ["—"]
@@ -977,7 +1021,7 @@ async def r_admins(q, context):
 # ====================== هندلرها ======================
 OWNER_ONLY = {"ad", "adadd", "addel", "bk"}
 # کارهایی که ادمین عادی (محدود به کانال خودش) می‌تونه انجام بده
-SCOPED_OK = {"home", "sg", "sd", "ss", "sx", "sy", "sn", "num", "uch", "st"}
+SCOPED_OK = {"home", "sg", "sd", "ss", "sx", "sy", "sn", "sm", "nm", "num", "uch", "st"}
 OWNER_STATES = {"add_channel", "add_sponsor", "add_bot", "add_admin", "ban_user", "edit_welcome", "edit_join", "broadcast"}
 
 
@@ -996,6 +1040,7 @@ async def cancel_cmd(update, context):
     context.user_data.pop("pending", None)
     context.user_data.pop("bc", None)
     context.user_data.pop("num_for", None)
+    context.user_data.pop("draft", None)
     await update.message.reply_text("باشه، لغو شد. /admin")
 
 
@@ -1016,7 +1061,7 @@ async def admin_cb(update, context):
     if not is_owner(uid) and act not in SCOPED_OK:
         await q.answer("فقط مالک دسترسی داره", show_alert=True)
         return
-    if act in ("sd", "ss", "sx", "sy", "sn") and not can_song(uid, arg):
+    if act in ("sd", "ss", "sx", "sy", "sn", "sm") and not can_song(uid, arg):
         await q.answer("این آهنگ برای کانال تو نیست", show_alert=True)
         return
     if act == "uch" and not can_channel(uid, int(arg)):
@@ -1103,6 +1148,21 @@ async def admin_cb(update, context):
         s = get_song(arg)
         if s:
             await context.bot.send_audio(uid, s[0], caption=f"🎵 {s[1]}")
+    elif act == "nm":
+        d = context.user_data.get("draft")
+        if not d or not d.get("suggest"):
+            await edit(q, "این مرحله منقضی شده. آهنگ رو دوباره بفرست.")
+            return
+        await edit(q, f"⏳ در حال ذخیره: {d['suggest']}")
+        await finish_name(context, q.message.chat_id, uid, d["suggest"])
+    elif act == "sm":
+        _ask(context, "edit_name")
+        context.user_data["num_for"] = arg
+        await edit(
+            q,
+            "اسم جدید آهنگ رو بفرست. («خواننده - اسم» بنویسی تو پلیر هم همین‌طوری نشون داده می‌شه)",
+            back_kb(f"a:sd:{arg}"),
+        )
     elif act == "sn":
         _ask(context, "edit_num")
         context.user_data["num_for"] = arg
@@ -1416,6 +1476,67 @@ def num_prompt(context, code):
     return "🔢 کد این آهنگ چنده؟ عدد رو بفرست.\n(/cancel برای لغو)", kb
 
 
+async def after_song_saved(context, chat_id, uid, code, title, ch_id, note=""):
+    head = f"✅ آهنگ کامل ذخیره شد: {title}" + (f"\n{note}" if note else "")
+    if ch_id is None:
+        context.user_data["await"] = "song_chan"
+        kb = InlineKeyboardMarkup(
+            [[btn(f"📢 {short(c[1])}", f"a:uch:{c[0]}")] for c in channels_for(uid)]
+        )
+        await context.bot.send_message(chat_id, f"{head}\n\n📢 این آهنگ برای کدوم کانال باشه؟", reply_markup=kb)
+    else:
+        text, kb = num_prompt(context, code)
+        await context.bot.send_message(chat_id, f"{head}\n\n{text}", reply_markup=kb)
+
+
+async def finish_name(context, chat_id, uid, name):
+    """اسم آهنگ مشخص شد: فایل با اسم جدید دوباره آپلود می‌شه، آهنگ ذخیره می‌شه، بعدش کانال/کد."""
+    d = context.user_data.pop("draft", None)
+    context.user_data.pop("await", None)
+    if not d:
+        await context.bot.send_message(chat_id, "این مرحله منقضی شده. آهنگ رو دوباره بفرست.")
+        return
+    chans = channels_for(uid)
+    ch_id = chans[0][0] if len(chans) == 1 else None
+    default_perf = channel_tag(ch_id)
+    new_id, note = await retag_file(
+        context.bot, chat_id, d["file_id"], name, default_perf,
+        duration=d.get("duration"), size=d.get("size"), filename_hint=d.get("file_name"),
+    )
+    code = add_song(new_id or d["file_id"], name, ch_id)
+    context.user_data["pending"] = (code, name)
+    await after_song_saved(context, chat_id, uid, code, name, ch_id, note)
+
+
+async def h_song_name(update, context):
+    msg = update.message
+    name = (msg.text or "").strip()
+    if not name or len(name) > 120:
+        await msg.reply_text("اسم آهنگ رو به‌صورت متن (حداکثر ۱۲۰ حرف) بفرست. (/cancel برای لغو)")
+        return
+    await finish_name(context, msg.chat_id, update.effective_user.id, name)
+
+
+async def h_edit_name(update, context):
+    msg = update.message
+    code = context.user_data.get("num_for")
+    name = (msg.text or "").strip()
+    song = get_song(code) if code else None
+    if not song or not name or len(name) > 120:
+        await msg.reply_text("اسم جدید رو به‌صورت متن (حداکثر ۱۲۰ حرف) بفرست. (/cancel برای لغو)")
+        return
+    context.user_data.pop("await", None)
+    context.user_data.pop("num_for", None)
+    new_id, note = await retag_file(
+        context.bot, msg.chat_id, song[0], name, channel_tag(song_channel(code))
+    )
+    update_song_file(code, new_id or song[0], name)
+    await msg.reply_text(
+        f"✅ اسم آهنگ شد: {name}\n{note}\n(پست‌هایی که قبلاً تو کانال رفتن عوض نمی‌شن.)",
+        reply_markup=back_kb(f"a:sd:{code}"),
+    )
+
+
 async def h_song_num(update, context, editing):
     msg = update.message
     code = context.user_data.get("num_for")
@@ -1539,6 +1660,10 @@ async def handle_input(update, context):
         await h_text_setting(update, context, "join_text", w)
     elif w == "broadcast":
         await h_broadcast(update, context)
+    elif w == "song_name":
+        await h_song_name(update, context)
+    elif w == "edit_name":
+        await h_edit_name(update, context)
     elif w == "song_chan":
         await update.message.reply_text("کانال رو با دکمه‌های بالا انتخاب کن. (/cancel برای لغو)")
     elif w == "song_num":
