@@ -1,7 +1,9 @@
+import asyncio
 import html
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
@@ -66,7 +68,7 @@ async def send_song(bot, chat_id, code):
     caption = f"🎵 <b>{html.escape(title)}</b>"
     if num:
         caption += f"\n🔢 کد: <b>{num}</b> · نسخه‌ی کامل"
-    tag = html.escape(ap.channel_tag(ch_id))
+    tag = html.escape(ap.channel_footer(ch_id))
     if tag:
         caption += f"\n\n📣 {tag}"
     await bot.send_audio(
@@ -78,12 +80,13 @@ async def send_song(bot, chat_id, code):
     )
 
 
-def demo_caption(title, num, tag):
+def demo_caption(title, num, tag, hint=None):
     parts = [f"🎵 <b>{html.escape(title)}</b>"]
     if num:
         parts.append(f"🔢 کد: <b>{num}</b>")
-    hint = "🎧 این فقط دموئه! نسخه‌ی کامل با کیفیت اصلی رو از دکمه‌ی زیر بگیر 👇"
-    cap = "\n".join(parts) + f"\n\n<blockquote>{hint}</blockquote>"
+    cap = "\n".join(parts)
+    if hint:
+        cap += f"\n\n<blockquote>{html.escape(hint)}</blockquote>"
     tag = html.escape(tag or "")
     if tag:
         cap += f"\n\n📣 {tag}"
@@ -237,6 +240,139 @@ async def send_demo(bot, target, msg, media, name, default_perf, caption, kb):
             await bot.send_audio(target, media.file_id, caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
+async def _run(*args):
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    out, err = await proc.communicate()
+    return proc.returncode, out.decode(errors="ignore"), err.decode(errors="ignore")
+
+
+async def make_clip(data, start=None, length=30):
+    """۳۰ ثانیه از آهنگ برش می‌زنه (۱۲۸kbps، با فید، بدون تگ و کاور). -> (bytes, duration)"""
+    with tempfile.TemporaryDirectory() as td:
+        src, dst = os.path.join(td, "in"), os.path.join(td, "out.mp3")
+        with open(src, "wb") as f:
+            f.write(data)
+        rc, out, err = await _run(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", src
+        )
+        if rc != 0:
+            raise RuntimeError("فایل صوتی قابل خوندن نیست")
+        dur = float(out.strip() or 0)
+        if dur < 8:
+            raise RuntimeError("آهنگ خیلی کوتاهه")
+        if start is None:  # خودکار: حدود یک‌سوم آهنگ
+            start = min(dur * 0.33, max(0.0, dur - length)) if dur > length + 5 else 0.0
+        start = max(0.0, min(start, dur - 5))
+        ln = min(float(length), dur - start)
+        fade_out = max(0.0, ln - 1.0)
+        rc, _, err = await _run(
+            "ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{ln:.2f}", "-i", src,
+            "-vn", "-map_metadata", "-1",
+            "-af", f"afade=t=in:st=0:d=0.5,afade=t=out:st={fade_out:.2f}:d=1",
+            "-c:a", "libmp3lame", "-b:a", "128k", dst,
+        )
+        if rc != 0:
+            raise RuntimeError("ffmpeg خطا داد: " + err[-150:])
+        with open(dst, "rb") as f:
+            return f.read(), ln
+
+
+def parse_time(text):
+    """'1:05' یا '65' -> ثانیه (یا None)"""
+    t = ap.norm_digits((text or "").strip())
+    m = re.fullmatch(r"(?:(\d{1,3}):)?(\d{1,2})(?:\.\d+)?", t) if ":" in t else re.fullmatch(r"(\d{1,4})", t)
+    if not m:
+        return None
+    if ":" in t:
+        return int(m.group(1) or 0) * 60 + int(m.group(2))
+    return int(m.group(1))
+
+
+async def make_and_post_clip(context, chat_id, uid, code, start):
+    bot = context.bot
+    song, full = ap.get_song(code), ap.get_song_full(code)
+    if not song or not full:
+        await bot.send_message(chat_id, "این آهنگ پیدا نشد.")
+        return
+    title, num, ch_id = full[1], full[3], full[4]
+    ch = ap.get_channel(ch_id) if ch_id else ap.get_main_channel()
+    if not ch:
+        await bot.send_message(chat_id, "کانال این آهنگ پیدا نشد.")
+        return
+    try:
+        f = await bot.get_file(song[0])
+        data = bytes(await f.download_as_bytearray())
+    except Exception as e:
+        await bot.send_message(chat_id, f"⚠️ فایل رو نتونستم دانلود کنم ({e}). دمو رو خودت بفرست.")
+        return
+    try:
+        clip, ln = await make_clip(data, start)
+    except FileNotFoundError:
+        await bot.send_message(chat_id, "⚠️ ffmpeg روی سرور نصب نیست: apt install -y ffmpeg")
+        return
+    except Exception as e:
+        await bot.send_message(chat_id, f"⚠️ برش نشد: {e}\nدمو رو خودت بفرست.")
+        return
+    me = await bot.get_me()
+    tag = ap.channel_footer(ch[0])
+    caption = demo_caption(title, num, tag, ap.channel_hint(ch[0]))
+    t, perf = ap.split_name(title, ap.channel_tag(ch[0]))
+    fname = (re.sub(r'[\\/:*?"<>|]', "", title).strip()[:60] or "demo") + ".mp3"
+    try:
+        await bot.send_audio(
+            ch[0], audio=clip, filename=fname, title=t, performer=perf or None, duration=int(ln),
+            caption=caption, parse_mode=ParseMode.HTML, reply_markup=demo_keyboard(code, me.username),
+        )
+    except Exception as e:
+        await bot.send_message(chat_id, f"❌ ارسال به کانال نشد (ربات ادمین کانال هست؟):\n{e}")
+        return
+    context.user_data.pop("pending", None)
+    await bot.send_message(chat_id, f"✅ دموی {int(ln)} ثانیه‌ای ساخته شد و تو «{ch[1]}» منتشر شد.")
+
+
+async def clip_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    uid = q.from_user.id
+    parts = q.data.split(":")  # c:cut:<code>  |  c:go:<code>
+    if len(parts) < 3 or not ap.is_admin(uid):
+        await q.answer()
+        return
+    act, code = parts[1], parts[2]
+    if not ap.can_song(uid, code):
+        await q.answer("این آهنگ برای کانال تو نیست", show_alert=True)
+        return
+    await q.answer()
+    if act == "cut":
+        context.user_data["await"] = "clip_start"
+        context.user_data["clip_for"] = code
+        await q.edit_message_text(
+            "✂️ از کجای آهنگ شروع کنم؟ زمان رو بفرست (مثلاً 1:05) یا «خودکار» رو بزن.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🤖 خودکار (حدود یک‌سوم آهنگ)", callback_data=f"c:go:{code}")]]
+            ),
+        )
+    elif act == "go":
+        context.user_data.pop("await", None)
+        context.user_data.pop("clip_for", None)
+        await q.edit_message_text("⏳ در حال ساخت دمو…")
+        await make_and_post_clip(context, q.message.chat_id, uid, code, None)
+
+
+async def handle_clip_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    start = parse_time(msg.text)
+    code = context.user_data.get("clip_for")
+    if start is None or not code or not ap.can_song(update.effective_user.id, code):
+        await msg.reply_text("زمان رو مثل 1:05 یا 65 (ثانیه) بفرست. (/cancel برای لغو)")
+        return
+    context.user_data.pop("await", None)
+    context.user_data.pop("clip_for", None)
+    await msg.reply_text("⏳ در حال ساخت دمو…")
+    await make_and_post_clip(context, msg.chat_id, update.effective_user.id, code, float(start))
+
+
 async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     uid = update.effective_user.id
@@ -259,8 +395,8 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         num = full[3] if full else None
         kb = demo_keyboard(code, me.username)
-        tag = ap.channel_tag(ch[0])
-        caption = demo_caption(title, num, tag)
+        tag = ap.channel_footer(ch[0])
+        caption = demo_caption(title, num, tag, ap.channel_hint(ch[0]))
         try:
             await send_demo(context.bot, ch[0], msg, media, title, tag, caption, kb)
         except Exception as e:
@@ -313,6 +449,9 @@ async def private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     admin = ap.is_admin(user.id)
     if admin:
+        if context.user_data.get("await") == "clip_start" and msg.text:
+            await handle_clip_start(update, context)
+            return
         if await ap.handle_input(update, context):  # ورودی پنل / کانال / کد آهنگ
             return
         if not msg.text:
@@ -342,6 +481,7 @@ def main():
     app.add_handler(CallbackQueryHandler(check_cb, pattern=r"^check:"))
     app.add_handler(CallbackQueryHandler(vote_cb, pattern=r"^v:"))
     app.add_handler(CallbackQueryHandler(react_cb, pattern=r"^r:"))
+    app.add_handler(CallbackQueryHandler(clip_cb, pattern=r"^c:"))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, private_message))
     app.run_polling()
 
