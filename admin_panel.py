@@ -71,6 +71,8 @@ def init_db():
         """CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""",
         """CREATE TABLE IF NOT EXISTS votes (
             code TEXT, user_id INTEGER, value INTEGER, PRIMARY KEY (code, user_id))""",
+        """CREATE TABLE IF NOT EXISTS channel_prefs (
+            chat_id INTEGER, key TEXT, value TEXT, PRIMARY KEY (chat_id, key))""",
         """CREATE TABLE IF NOT EXISTS admin_channels (
             user_id INTEGER, chat_id INTEGER, PRIMARY KEY (user_id, chat_id))""",
         """CREATE TABLE IF NOT EXISTS sponsor_channels (
@@ -328,6 +330,7 @@ def add_channel(chat_id, title, username, link):
 def del_channel(chat_id):
     query("DELETE FROM channels WHERE chat_id=?", (chat_id,), None)
     query("DELETE FROM admin_channels WHERE chat_id=?", (chat_id,), None)
+    query("DELETE FROM channel_prefs WHERE chat_id=?", (chat_id,), None)
     if not query("SELECT 1 FROM channels WHERE is_main=1", (), "one"):
         query(
             "UPDATE channels SET is_main=1 WHERE chat_id=(SELECT chat_id FROM channels LIMIT 1)",
@@ -530,6 +533,10 @@ def btn(text, data=None, url=None):
     return InlineKeyboardButton(text, callback_data=data)
 
 
+def cut_kb(code):
+    return InlineKeyboardMarkup([[btn("✂️ ۳۰ ثانیه از خود آهنگ (بدون دمو)", f"c:cut:{code}")]])
+
+
 def back_kb(target="a:home"):
     return InlineKeyboardMarkup([[btn("🔙 برگشت", target)]])
 
@@ -544,6 +551,40 @@ def channel_tag(chat_id=None):
 
 def main_tag():
     return channel_tag(None)
+
+
+HINT_DEFAULT = "🎧 دمو · نسخه‌ی کامل از دکمه‌ی زیر 👇"
+
+
+def get_pref(chat_id, key, default=None):
+    row = query("SELECT value FROM channel_prefs WHERE chat_id=? AND key=?", (chat_id, key), "one")
+    return row[0] if row else default
+
+
+def set_pref(chat_id, key, value):
+    query(
+        "INSERT INTO channel_prefs (chat_id, key, value) VALUES (?,?,?) "
+        "ON CONFLICT(chat_id, key) DO UPDATE SET value=excluded.value",
+        (chat_id, key, value),
+        None,
+    )
+
+
+def del_prefs(chat_id):
+    query("DELETE FROM channel_prefs WHERE chat_id=?", (chat_id,), None)
+
+
+def channel_hint(chat_id):
+    """متن کادر راهنمای زیر دمو (هر کانال جدا). '' یعنی بدون کادر."""
+    v = get_pref(chat_id, "hint")
+    if v is None:
+        return HINT_DEFAULT
+    return "" if v == "-" else v
+
+
+def channel_footer(chat_id):
+    """خط پایین پست (آیدی کانال یا ربات) — پیش‌فرض آیدی خود کانال."""
+    return get_pref(chat_id, "footer") or channel_tag(chat_id)
 
 
 async def bot_is_admin(bot, chat_id):
@@ -754,6 +795,7 @@ def dashboard_kb(uid):
         return InlineKeyboardMarkup(
             [
                 [btn("🎵 آهنگ‌های من", "a:sg:0"), btn("📊 آمار من", "a:st")],
+                [btn("🎨 قالب پست", "a:tp")],
                 [btn("🔄 بروزرسانی", "a:home")],
             ]
         )
@@ -761,7 +803,7 @@ def dashboard_kb(uid):
         [btn("📢 کانال‌ها", "a:ch"), btn("🎁 اسپانسرها", "a:bt")],
         [btn("🎵 آهنگ‌ها", "a:sg:0"), btn("📊 آمار", "a:st")],
         [btn("📣 ارسال همگانی", "a:bc"), btn("🚫 مسدودی‌ها", "a:bn")],
-        [btn("⚙️ تنظیمات", "a:se")],
+        [btn("⚙️ تنظیمات", "a:se"), btn("🎨 قالب پست", "a:tp")],
     ]
     if is_owner(uid):
         rows[-1].append(btn("👤 ادمین‌ها", "a:ad"))
@@ -920,6 +962,50 @@ async def r_stats(q, context):
     await edit(q, "\n".join(lines), back_kb())
 
 
+def tpl_preview(chat_id):
+    hint, foot = channel_hint(chat_id), channel_footer(chat_id)
+    lines = ["🎵 اسم آهنگ", "🔢 کد: 1", ""]
+    if hint:
+        lines += [f"┃ {hint}", ""]
+    if foot:
+        lines.append(f"📣 {foot}")
+    return "\n".join(lines)
+
+
+async def r_tpl(q, context, chat_id):
+    ch = get_channel(chat_id)
+    if not ch:
+        await edit(q, "این کانال پیدا نشد.", back_kb())
+        return
+    kb = InlineKeyboardMarkup(
+        [
+            [btn("✏️ متن کادر راهنما", f"a:tph:{chat_id}"), btn("🧹 بدون کادر", f"a:tpx:{chat_id}")],
+            [btn("✏️ خط پایین (آیدی کانال یا ربات)", f"a:tpf:{chat_id}")],
+            [btn("♻️ برگردوندن به پیش‌فرض", f"a:tpr:{chat_id}")],
+            [btn("🔙 برگشت", "a:home")],
+        ]
+    )
+    await edit(
+        q,
+        f"🎨 قالب پست — {ch[1]}\n\nپیش‌نمایش (زیر دمو و آهنگ کامل):\n\n{tpl_preview(chat_id)}\n\n"
+        "• کادر راهنما: متنی که زیر دمو تو کادر میاد (کوتاه بنویس تا یه خط بشه).\n"
+        "• خط پایین: آیدی کانال یا رباتی که پایین پست و آهنگ می‌نویسی.",
+        kb,
+    )
+
+
+async def r_tpl_list(q, context):
+    chans = channels_for(q.from_user.id)
+    if not chans:
+        await edit(q, "هنوز کانالی بهت اختصاص داده نشده.", back_kb())
+    elif len(chans) == 1:
+        await r_tpl(q, context, chans[0][0])
+    else:
+        kb = [[btn(f"📢 {short(c[1], 26)}", f"a:tpc:{c[0]}")] for c in chans]
+        kb.append([btn("🔙 برگشت", "a:home")])
+        await edit(q, "قالب پست کدوم کانال رو می‌خوای عوض کنی؟", InlineKeyboardMarkup(kb))
+
+
 async def r_stats_scoped(q, context):
     ids = tuple(admin_chat_ids(q.from_user.id))
     if not ids:
@@ -1021,7 +1107,10 @@ async def r_admins(q, context):
 # ====================== هندلرها ======================
 OWNER_ONLY = {"ad", "adadd", "addel", "bk"}
 # کارهایی که ادمین عادی (محدود به کانال خودش) می‌تونه انجام بده
-SCOPED_OK = {"home", "sg", "sd", "ss", "sx", "sy", "sn", "sm", "nm", "num", "uch", "st"}
+SCOPED_OK = {
+    "home", "sg", "sd", "ss", "sx", "sy", "sn", "sm", "nm", "num", "uch", "st",
+    "tp", "tpc", "tph", "tpx", "tpf", "tpr",
+}
 OWNER_STATES = {"add_channel", "add_sponsor", "add_bot", "add_admin", "ban_user", "edit_welcome", "edit_join", "broadcast"}
 
 
@@ -1041,6 +1130,8 @@ async def cancel_cmd(update, context):
     context.user_data.pop("bc", None)
     context.user_data.pop("num_for", None)
     context.user_data.pop("draft", None)
+    context.user_data.pop("clip_for", None)
+    context.user_data.pop("tp_for", None)
     await update.message.reply_text("باشه، لغو شد. /admin")
 
 
@@ -1063,6 +1154,9 @@ async def admin_cb(update, context):
         return
     if act in ("sd", "ss", "sx", "sy", "sn", "sm") and not can_song(uid, arg):
         await q.answer("این آهنگ برای کانال تو نیست", show_alert=True)
+        return
+    if act in ("tpc", "tph", "tpx", "tpf", "tpr") and not can_channel(uid, int(arg)):
+        await q.answer("این کانال برای تو نیست", show_alert=True)
         return
     if act == "uch" and not can_channel(uid, int(arg)):
         await q.answer("این کانال برای تو نیست", show_alert=True)
@@ -1148,6 +1242,32 @@ async def admin_cb(update, context):
         s = get_song(arg)
         if s:
             await context.bot.send_audio(uid, s[0], caption=f"🎵 {s[1]}")
+    elif act == "tp":
+        await r_tpl_list(q, context)
+    elif act == "tpc":
+        await r_tpl(q, context, int(arg))
+    elif act == "tph":
+        _ask(context, "edit_hint")
+        context.user_data["tp_for"] = int(arg)
+        await edit(
+            q,
+            "متن جدید کادر راهنما رو بفرست (یه جمله‌ی کوتاه، حداکثر ۱۲۰ حرف):\nمثلاً: 🎧 REMIX BY WHATSMUSIC",
+            back_kb(f"a:tpc:{arg}"),
+        )
+    elif act == "tpx":
+        set_pref(int(arg), "hint", "-")
+        await r_tpl(q, context, int(arg))
+    elif act == "tpf":
+        _ask(context, "edit_footer")
+        context.user_data["tp_for"] = int(arg)
+        await edit(
+            q,
+            "آیدی پایین پست رو بفرست (کانال یا ربات)، مثلاً @mychannel یا @my_bot:",
+            back_kb(f"a:tpc:{arg}"),
+        )
+    elif act == "tpr":
+        del_prefs(int(arg))
+        await r_tpl(q, context, int(arg))
     elif act == "nm":
         d = context.user_data.get("draft")
         if not d or not d.get("suggest"):
@@ -1176,7 +1296,9 @@ async def admin_cb(update, context):
         context.user_data.pop("num_for", None)
         await edit(
             q,
-            f"✅ کد {arg} ثبت شد.\n\nحالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n(نمی‌خوای دمو بذاری؟ /cancel)",
+            f"✅ کد {arg} ثبت شد.\n\nحالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n"
+            "دمو نداری؟ دکمه‌ی زیر ۳۰ ثانیه از خود آهنگ می‌سازه. (/cancel برای رد کردن)",
+            cut_kb(code),
         )
     elif act == "sx":
         s = get_song_full(arg)
@@ -1508,6 +1630,28 @@ async def finish_name(context, chat_id, uid, name):
     await after_song_saved(context, chat_id, uid, code, name, ch_id, note)
 
 
+async def h_pref(update, context, key):
+    msg = update.message
+    chat_id = context.user_data.get("tp_for")
+    t = (msg.text or "").strip()
+    if not chat_id or not t or not can_channel(update.effective_user.id, chat_id):
+        await msg.reply_text("متن معتبر بفرست. (/cancel برای لغو)")
+        return
+    if key == "footer":
+        m = re.search(r"(?:t\.me/|@)([A-Za-z0-9_]{4,})", t)
+        if m:
+            t = "@" + m.group(1)
+        elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", t):
+            t = "@" + t
+    if len(t) > (64 if key == "footer" else 120):
+        await msg.reply_text("خیلی بلنده، کوتاه‌ترش کن.")
+        return
+    set_pref(chat_id, key, t)
+    context.user_data.pop("await", None)
+    context.user_data.pop("tp_for", None)
+    await msg.reply_text("✅ ذخیره شد.", reply_markup=back_kb(f"a:tpc:{chat_id}"))
+
+
 async def h_song_name(update, context):
     msg = update.message
     name = (msg.text or "").strip()
@@ -1557,7 +1701,9 @@ async def h_song_num(update, context, editing):
         await msg.reply_text(f"✅ کد آهنگ شد {n}", reply_markup=back_kb(f"a:sd:{code}"))
     else:
         await msg.reply_text(
-            f"✅ کد {n} ثبت شد.\n\nحالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n(نمی‌خوای دمو بذاری؟ /cancel)"
+            f"✅ کد {n} ثبت شد.\n\nحالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n"
+            "دمو نداری؟ دکمه‌ی زیر ۳۰ ثانیه از خود آهنگ می‌سازه. (/cancel برای رد کردن)",
+            reply_markup=cut_kb(code),
         )
 
 
@@ -1660,6 +1806,10 @@ async def handle_input(update, context):
         await h_text_setting(update, context, "join_text", w)
     elif w == "broadcast":
         await h_broadcast(update, context)
+    elif w == "edit_hint":
+        await h_pref(update, context, "hint")
+    elif w == "edit_footer":
+        await h_pref(update, context, "footer")
     elif w == "song_name":
         await h_song_name(update, context)
     elif w == "edit_name":
