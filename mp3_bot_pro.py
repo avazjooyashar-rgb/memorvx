@@ -66,7 +66,7 @@ async def send_song(bot, chat_id, code):
     ap.inc_download(code, chat_id)
     caption = f"🎵 <b>{html.escape(title)}</b>"
     if num:
-        caption += f"\n🔢 کد: <b>{num}</b> · نسخه‌ی کامل"
+        caption += f"\n🔢 کد: <b>{html.escape(str(num))}</b> · نسخه‌ی کامل"
     foot = html.escape(ap.footer_line(ch_id))
     if foot:
         caption += "\n\n" + foot
