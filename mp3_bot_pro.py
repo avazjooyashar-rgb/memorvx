@@ -5,7 +5,6 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from urllib.parse import quote
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
@@ -68,9 +67,9 @@ async def send_song(bot, chat_id, code):
     caption = f"🎵 <b>{html.escape(title)}</b>"
     if num:
         caption += f"\n🔢 کد: <b>{num}</b> · نسخه‌ی کامل"
-    tag = html.escape(ap.channel_footer(ch_id))
-    if tag:
-        caption += f"\n\n📣 {tag}"
+    foot = html.escape(ap.footer_line(ch_id))
+    if foot:
+        caption += "\n\n" + foot
     await bot.send_audio(
         chat_id,
         file_id,
@@ -80,35 +79,17 @@ async def send_song(bot, chat_id, code):
     )
 
 
-def demo_caption(title, num, tag, hint=None):
-    parts = [f"🎵 <b>{html.escape(title)}</b>"]
-    if num:
-        parts.append(f"🔢 کد: <b>{num}</b>")
-    cap = "\n".join(parts)
-    if hint:
-        cap += f"\n\n<blockquote>{html.escape(hint)}</blockquote>"
-    tag = html.escape(tag or "")
-    if tag:
-        cap += f"\n\n📣 {tag}"
-    return cap
+def demo_caption(title, num, chat_id, user_caption=""):
+    """کپشن پست دمو: اسم، کد، کپشن ادمین، کادر راهنما، ردیف ری‌اکشن و خط Telegram."""
+    return ap.post_caption(title, num, chat_id, user_caption)
 
 
 def demo_keyboard(code, bot_username):
-    """دکمه‌های زیر پست دمو: دانلود، کانال، اشتراک‌گذاری. (ری‌اکشن‌ها خود تلگرامه، دکمه نیست.)"""
-    full = ap.get_song_full(code)
-    if not full:
+    """زیر پست دمو فقط یک دکمه: دریافت آهنگ کامل."""
+    if not ap.get_song_full(code):
         return None
-    title, ch_id = full[1], full[4]
-    ch = ap.get_channel(ch_id) if ch_id else ap.get_main_channel()
     link = f"https://t.me/{bot_username}?start={code}"
-    rows = [[InlineKeyboardButton("📥 دریافت آهنگ کامل", url=link)]]
-    second = []
-    if ch and ch[3]:
-        second.append(InlineKeyboardButton("📢 کانال ما", url=ch[3]))
-    share = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(title)}"
-    second.append(InlineKeyboardButton("🔗 اشتراک‌گذاری", url=share))
-    rows.append(second)
-    return InlineKeyboardMarkup(rows)
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📥 دریافت آهنگ کامل", url=link)]])
 
 
 # ---------- کاربر ----------
@@ -316,9 +297,8 @@ async def make_and_post_clip(context, chat_id, uid, code, start):
         await bot.send_message(chat_id, f"⚠️ برش نشد: {e}\nدمو رو خودت بفرست.")
         return
     me = await bot.get_me()
-    tag = ap.channel_footer(ch[0])
-    caption = demo_caption(title, num, tag, ap.channel_hint(ch[0]))
-    t, perf = ap.split_name(title, ap.channel_tag(ch[0]))
+    caption = demo_caption(title, num, ch[0], ap.get_song_caption(code))
+    t, perf = ap.split_name(title, ap.channel_footer(ch[0]))
     fname = (re.sub(r'[\\/:*?"<>|]', "", title).strip()[:60] or "demo") + ".mp3"
     try:
         await bot.send_audio(
@@ -396,7 +376,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         num = full[3] if full else None
         kb = demo_keyboard(code, me.username)
         tag = ap.channel_footer(ch[0])
-        caption = demo_caption(title, num, tag, ap.channel_hint(ch[0]))
+        caption = demo_caption(title, num, ch[0], ap.get_song_caption(code))
         try:
             await send_demo(context.bot, ch[0], msg, media, title, tag, caption, kb)
         except Exception as e:
@@ -418,7 +398,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("هنوز کانالی بهت اختصاص داده نشده. به مالک ربات بگو.")
         return
 
-    # آهنگ کامل رسید: اسم آهنگ رو از ادمین می‌پرسیم (کپشن و تگ‌های فایل اصلی استفاده نمی‌شن)
+    # آهنگ کامل رسید: (کانال) و اسم آهنگ رو از ادمین می‌پرسیم (کپشن و تگ‌های فایل اصلی استفاده نمی‌شن)
     t = getattr(media, "title", None)
     p = getattr(media, "performer", None)
     fn = getattr(media, "file_name", None)
@@ -431,17 +411,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "size": getattr(media, "file_size", None),
         "file_name": fn,
     }
-    context.user_data["await"] = "song_name"
-    kb = (
-        InlineKeyboardMarkup([[InlineKeyboardButton(f"✅ همین: {ap.short(suggest, 28)}", callback_data="a:nm:use")]])
-        if suggest
-        else None
-    )
-    await msg.reply_text(
-        "✅ آهنگ کامل رسید.\n\n✏️ اسم آهنگ چی باشه؟\nمثلاً: Vahid Moradi - Yare Jangi\n"
-        "(اگه «خواننده - اسم» بنویسی، تو پلیر هم همین‌طوری نشون داده می‌شه)\n(/cancel برای لغو)",
-        reply_markup=kb,
-    )
+    await ap.start_song_flow(context, msg.chat_id, uid)
 
 
 async def private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
