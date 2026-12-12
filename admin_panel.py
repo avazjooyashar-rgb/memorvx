@@ -1,6 +1,7 @@
 """پنل مدیریت حرفه‌ای ربات mp3 (دستور /admin).
 دیتابیس، عضویت اجباری (کانال + ربات)، آمار، آهنگ‌ها، ارسال همگانی، مسدودی، تنظیمات، بکاپ."""
 import asyncio
+import html
 import io
 import logging
 import os
@@ -93,6 +94,8 @@ def init_db():
         query("ALTER TABLE songs ADD COLUMN num INTEGER", fetch=None)
     if "channel_id" not in cols:
         query("ALTER TABLE songs ADD COLUMN channel_id INTEGER", fetch=None)
+    if "caption" not in cols:
+        query("ALTER TABLE songs ADD COLUMN caption TEXT", fetch=None)
     bcols = [r[1] for r in query("PRAGMA table_info(bots)")]
     if "chat_id" not in bcols:
         query("ALTER TABLE bots ADD COLUMN chat_id INTEGER", fetch=None)
@@ -142,6 +145,15 @@ def song_channel(code):
 
 def set_song_channel(code, chat_id):
     query("UPDATE songs SET channel_id=? WHERE code=?", (chat_id, code), None)
+
+
+def get_song_caption(code):
+    row = query("SELECT caption FROM songs WHERE code=?", (code,), "one")
+    return row[0] if row and row[0] else ""
+
+
+def set_song_caption(code, text):
+    query("UPDATE songs SET caption=? WHERE code=?", (text or None, code), None)
 
 
 def backfill_song_channels():
@@ -581,6 +593,28 @@ def embed_tags(data, title, artist, album=None, cover=None):
             pass
 
 
+async def _to_mp3(data):
+    """هر فایل صوتی (m4a/ogg/...) -> mp3 تا تگ داخلش نوشته بشه. خطا: None"""
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = os.path.join(td, "in"), os.path.join(td, "out.mp3")
+            with open(src, "wb") as f:
+                f.write(data)
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-i", src, "-vn", "-map_metadata", "-1",
+                "-c:a", "libmp3lame", "-b:a", "192k", dst,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            if proc.returncode != 0:
+                return None
+            with open(dst, "rb") as f:
+                return f.read()
+    except Exception as e:
+        log.warning("to_mp3 failed: %s", e)
+        return None
+
+
 async def retag_file(bot, chat_id, file_id, name, default_perf, duration=None, size=None,
                      filename_hint=None, cover=None):
     """فایل رو دانلود، تگ و کاور رو داخلش می‌نویسه و دوباره آپلود می‌کنه (تو چت chat_id).
@@ -593,15 +627,27 @@ async def retag_file(bot, chat_id, file_id, name, default_perf, duration=None, s
         f = await bot.get_file(file_id)
         data = bytes(await f.download_as_bytearray())
         thumb = None
+        embedded, converted = True, False
         try:
             data, thumb = await asyncio.to_thread(
                 embed_tags, data, title, perf, default_perf or None, cover
             )
         except Exception as e:
-            log.warning("embed failed: %s", e)
-            if cover:
-                raise ValueError("این فایل mp3 نیست و کاور داخلش نمی‌ره")
-        ext = os.path.splitext(filename_hint or "")[1] or ".mp3"
+            log.warning("embed failed (%s)، تلاش با تبدیل به mp3", e)
+            try:
+                mp3 = await _to_mp3(data)
+                if mp3 is None:
+                    raise ValueError("convert failed")
+                data, thumb = await asyncio.to_thread(
+                    embed_tags, mp3, title, perf, default_perf or None, cover
+                )
+                converted = True
+            except Exception as e2:
+                log.warning("embed after convert failed: %s", e2)
+                embedded = False
+                if cover:
+                    raise ValueError("این فایل mp3 نیست و کاور داخلش نمی‌ره")
+        ext = ".mp3" if converted else (os.path.splitext(filename_hint or "")[1] or ".mp3")
         fname = (re.sub(r'[\\/:*?"<>|]', "", name).strip()[:60] or "song") + ext
         m = await bot.send_audio(
             chat_id,
@@ -613,7 +659,14 @@ async def retag_file(bot, chat_id, file_id, name, default_perf, duration=None, s
             thumbnail=thumb,
             caption=f"🎵 {name}\n\n(نسخه‌ی ذخیره‌شده)",
         )
-        return m.audio.file_id, "✅ اسم و کاور داخل خود فایل نوشته شد."
+        if embedded:
+            return m.audio.file_id, "✅ اسم، خواننده و کاور داخل خود فایل نوشته شد." + (
+                " (فایل به mp3 تبدیل شد)" if converted else ""
+            )
+        return m.audio.file_id, (
+            "⚠️ تگ داخل خود فایل نوشته نشد (فایل mp3 نیست و تبدیل هم نشد؛ ffmpeg نصبه؟). "
+            "فقط اسم و خواننده‌ی پلیر تلگرام تنظیم شد."
+        )
     except Exception as e:
         log.warning("retag failed: %s", e)
         return None, f"⚠️ فایل ساخته نشد ({e})."
@@ -686,6 +739,45 @@ def channel_hint(chat_id):
 def channel_footer(chat_id):
     """خط پایین پست (آیدی کانال یا ربات) — پیش‌فرض آیدی خود کانال."""
     return get_pref(chat_id, "footer") or channel_tag(chat_id)
+
+
+REACT_DEFAULT = "🔥 اگه خوشت اومد ری‌اکشن بزن"
+DECO_LINE = "♡ Reaction  ·  ⎙ Save  ·  ➤ Share"
+
+
+def deco_on(chat_id):
+    return get_pref(chat_id, "deco", "1") == "1"
+
+
+def react_text(chat_id):
+    v = get_pref(chat_id, "react")
+    if v is None:
+        return REACT_DEFAULT
+    return "" if v == "-" else v
+
+
+def footer_line(chat_id):
+    tag = channel_footer(chat_id)
+    return f"Telegram : 👉 {tag}" if tag else ""
+
+
+def post_caption(title, num, chat_id, user_caption=""):
+    """کپشن پست دمو داخل کانال (HTML)."""
+    cap = f"🎵 <b>{html.escape(title)}</b>"
+    if num:
+        cap += f"\n🔢 کد: <b>{num}</b>"
+    if user_caption:
+        cap += f"\n\n<blockquote>{html.escape(user_caption)}</blockquote>"
+    hint = channel_hint(chat_id)
+    if hint:
+        cap += f"\n\n<blockquote>{html.escape(hint)}</blockquote>"
+    if deco_on(chat_id):
+        rt = react_text(chat_id)
+        cap += "\n\n" + (html.escape(rt) + "\n" if rt else "") + DECO_LINE
+    foot = footer_line(chat_id)
+    if foot:
+        cap += "\n\n" + html.escape(foot)
+    return cap
 
 
 async def bot_is_admin(bot, chat_id):
@@ -1065,12 +1157,18 @@ async def r_stats(q, context):
 
 
 def tpl_preview(chat_id):
-    hint, foot = channel_hint(chat_id), channel_footer(chat_id)
-    lines = ["🎵 اسم آهنگ", "🔢 کد: 1", ""]
+    lines = ["🎵 اسم آهنگ", "🔢 کد: 1", "", "┃ (کپشن ادمین زیر هر آهنگ)", ""]
+    hint = channel_hint(chat_id)
     if hint:
         lines += [f"┃ {hint}", ""]
+    if deco_on(chat_id):
+        rt = react_text(chat_id)
+        if rt:
+            lines.append(rt)
+        lines += [DECO_LINE, ""]
+    foot = footer_line(chat_id)
     if foot:
-        lines.append(f"📣 {foot}")
+        lines.append(foot)
     return "\n".join(lines)
 
 
@@ -1083,6 +1181,8 @@ async def r_tpl(q, context, chat_id):
         [
             [btn("✏️ متن کادر راهنما", f"a:tph:{chat_id}"), btn("🧹 بدون کادر", f"a:tpx:{chat_id}")],
             [btn("✏️ خط پایین (آیدی کانال یا ربات)", f"a:tpf:{chat_id}")],
+            [btn(f"{'✅' if deco_on(chat_id) else '⬜'} ردیف Reaction / Save / Share", f"a:tpd:{chat_id}")],
+            [btn("✏️ متن تشویق به ری‌اکشن", f"a:tpe:{chat_id}"), btn("🧹 بدون متن", f"a:tpt:{chat_id}")],
             [btn("🖼 کاور پیش‌فرض کانال", f"a:tcv:{chat_id}")],
             [btn("♻️ برگردوندن به پیش‌فرض", f"a:tpr:{chat_id}")],
             [btn("🔙 برگشت", "a:home")],
@@ -1215,7 +1315,7 @@ OWNER_ONLY = {"ad", "adadd", "addel", "bk"}
 SCOPED_OK = {
     "home", "sg", "sd", "ss", "sx", "sy", "sn", "sm", "nm", "num", "uch", "st",
     "tp", "tpc", "tph", "tpx", "tpf", "tpr",
-    "cv", "cx", "pb", "pn", "ec", "ecd", "tcv",
+    "cv", "cx", "pb", "pn", "ec", "ecd", "tcv", "tpd", "tpe", "tpt", "dch", "cps",
 }
 OWNER_STATES = {"add_channel", "add_sponsor", "add_bot", "add_admin", "ban_user", "edit_welcome", "edit_join", "broadcast"}
 
@@ -1258,10 +1358,10 @@ async def admin_cb(update, context):
     if not is_owner(uid) and act not in SCOPED_OK:
         await q.answer("فقط مالک دسترسی داره", show_alert=True)
         return
-    if act in ("sd", "ss", "sx", "sy", "sn", "sm", "ec", "ecd", "pn") and not can_song(uid, arg):
+    if act in ("sd", "ss", "sx", "sy", "sn", "sm", "ec", "ecd", "pn", "cps") and not can_song(uid, arg):
         await q.answer("این آهنگ برای کانال تو نیست", show_alert=True)
         return
-    if act in ("tpc", "tph", "tpx", "tpf", "tpr", "tcv") and not can_channel(uid, int(arg)):
+    if act in ("tpc", "tph", "tpx", "tpf", "tpr", "tcv", "tpd", "tpe", "tpt") and not can_channel(uid, int(arg)):
         await q.answer("این کانال برای تو نیست", show_alert=True)
         return
     if act == "uch" and not can_channel(uid, int(arg)):
@@ -1374,6 +1474,36 @@ async def admin_cb(update, context):
     elif act == "tpr":
         del_prefs(int(arg))
         await r_tpl(q, context, int(arg))
+    elif act == "tpd":
+        set_pref(int(arg), "deco", "0" if deco_on(int(arg)) else "1")
+        await r_tpl(q, context, int(arg))
+    elif act == "tpe":
+        _ask(context, "edit_react")
+        context.user_data["tp_for"] = int(arg)
+        await edit(
+            q,
+            "متن تشویق به ری‌اکشن رو بفرست (کوتاه، حداکثر ۱۲۰ حرف):\nمثلاً: 🔥 اگه خوشت اومد ری‌اکشن بزن",
+            back_kb(f"a:tpc:{arg}"),
+        )
+    elif act == "tpt":
+        set_pref(int(arg), "react", "-")
+        await r_tpl(q, context, int(arg))
+    elif act == "dch":
+        d = context.user_data.get("draft")
+        if not d or not can_channel(uid, int(arg)):
+            await edit(q, "این مرحله منقضی شده. آهنگ رو دوباره بفرست.")
+            return
+        d["channel"] = int(arg)
+        ch = get_channel(int(arg))
+        await edit(q, f"📢 کانال: {ch[1] if ch else arg}")
+        context.user_data["await"] = "song_name"
+        await context.bot.send_message(q.message.chat_id, NAME_PROMPT, reply_markup=name_kb(d.get("suggest")))
+    elif act == "cps":
+        context.user_data.pop("await", None)
+        context.user_data.pop("num_for", None)
+        set_song_caption(arg, "")
+        text, kb = demo_prompt(arg)
+        await edit(q, text, kb)
     elif act == "tcv":
         _ask(context, "edit_cover_pref")
         context.user_data["tp_for"] = int(arg)
@@ -1404,7 +1534,7 @@ async def admin_cb(update, context):
             return
         cover = None
         if arg == "def":
-            fid = cover_pref_id(single_channel(uid))
+            fid = cover_pref_id(d.get("channel") or single_channel(uid))
             if fid:
                 try:
                     cover = await fetch_file_bytes(context.bot, fid)
@@ -1460,12 +1590,8 @@ async def admin_cb(update, context):
             return
         context.user_data.pop("await", None)
         context.user_data.pop("num_for", None)
-        await edit(
-            q,
-            f"✅ کد {arg} ثبت شد.\n\nحالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n"
-            "دمو نداری؟ دکمه‌ی زیر ۳۰ ثانیه از خود آهنگ می‌سازه. (/cancel برای رد کردن)",
-            cut_kb(code),
-        )
+        text, kb = caption_prompt(context, code)
+        await edit(q, f"✅ کد {arg} ثبت شد.\n\n{text}", kb)
     elif act == "sx":
         s = get_song_full(arg)
         title = s[1] if s else arg
@@ -1781,7 +1907,7 @@ async def after_song_saved(context, chat_id, uid, code, title, ch_id, note=""):
         await context.bot.send_message(chat_id, f"{head}\n\n{text}", reply_markup=kb)
 
 
-# ---------- مراحل آپلود: اسم ← کاور ← (کانال) ← کد ← دمو ----------
+# ---------- مراحل آپلود: (کانال) ← اسم ← کاور ← کد ← کپشن ← دمو ----------
 def single_channel(uid):
     chans = channels_for(uid)
     return chans[0][0] if len(chans) == 1 else None
@@ -1822,7 +1948,7 @@ async def ask_cover(context, chat_id, uid, name):
     d["name"] = name
     context.user_data["await"] = "song_cover"
     rows = []
-    if cover_pref_id(single_channel(uid)):
+    if cover_pref_id(d.get("channel") or single_channel(uid)):
         rows.append([btn("🎨 کاور پیش‌فرض کانال", "a:cv:def")])
     rows.append([btn("⏭ همون کاور خود فایل", "a:cv:keep")])
     rows.append([btn("🔙 برگشت (اسم)", "a:cv:back"), btn("❌ لغو", "a:cx")])
@@ -1835,17 +1961,78 @@ async def ask_cover(context, chat_id, uid, name):
     )
 
 
+NAME_PROMPT = (
+    "✅ آهنگ کامل رسید.\n\n✏️ اسم آهنگ چی باشه؟\nمثلاً: Vahid Moradi - Yare Jangi\n"
+    "(اگه «خواننده - اسم» بنویسی، تو پلیر هم همین‌طوری نشون داده می‌شه)\n(/cancel برای لغو)"
+)
+
+
+async def start_song_flow(context, chat_id, uid):
+    """اگه ادمین چندتا کانال داره اول کانال رو می‌پرسه (تا تگ فایل از همون کانال پر بشه)، بعد اسم."""
+    d = context.user_data.get("draft")
+    if not d:
+        return
+    chans = channels_for(uid)
+    if len(chans) == 1:
+        d["channel"] = chans[0][0]
+    if len(chans) > 1 and not d.get("channel"):
+        context.user_data["await"] = "song_chan0"
+        kb = InlineKeyboardMarkup(
+            [[btn(f"📢 {short(c[1])}", f"a:dch:{c[0]}")] for c in chans] + [[btn("❌ لغو", "a:cx")]]
+        )
+        await context.bot.send_message(
+            chat_id, "✅ آهنگ کامل رسید.\n\n📢 این آهنگ برای کدوم کانال باشه؟", reply_markup=kb
+        )
+        return
+    context.user_data["await"] = "song_name"
+    await context.bot.send_message(chat_id, NAME_PROMPT, reply_markup=name_kb(d.get("suggest")))
+
+
+def caption_prompt(context, code):
+    context.user_data["await"] = "song_caption"
+    context.user_data["num_for"] = code
+    kb = InlineKeyboardMarkup(
+        [[btn("⏭ بدون کپشن", f"a:cps:{code}")], [btn("🔙 برگشت (کد)", f"a:pn:{code}")]]
+    )
+    return (
+        "✍️ کپشن زیر آهنگ چی باشه؟\n"
+        "یه متن قشنگ بنویس؛ تو کادر نقل‌قول زیر آهنگ تو کانال میاد.\n"
+        "نمی‌خوای؟ «⏭ بدون کپشن» رو بزن. (/cancel برای لغو)"
+    ), kb
+
+
+def demo_prompt(code):
+    return (
+        "حالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n"
+        "دمو نداری؟ دکمه‌ی زیر ۳۰ ثانیه از خود آهنگ می‌سازه. (/cancel برای رد کردن)"
+    ), cut_kb(code)
+
+
+async def h_song_caption(update, context):
+    msg = update.message
+    code = context.user_data.get("num_for")
+    t = (msg.text or "").strip()
+    if not code or not t or len(t) > 300 or not can_song(update.effective_user.id, code):
+        await msg.reply_text("کپشن رو به‌صورت متن (حداکثر ۳۰۰ حرف) بفرست، یا «بدون کپشن» رو بزن. (/cancel برای لغو)")
+        return
+    set_song_caption(code, t)
+    context.user_data.pop("await", None)
+    context.user_data.pop("num_for", None)
+    text, kb = demo_prompt(code)
+    await msg.reply_text("✅ کپشن ثبت شد.\n\n" + text, reply_markup=kb)
+
+
 async def finalize_song(context, chat_id, uid, cover=None):
-    """اسم و کاور مشخص شد: فایل با تگ و کاور جدید دوباره آپلود می‌شه، آهنگ ذخیره می‌شه، بعدش کانال/کد."""
+    """اسم و کاور مشخص شد: فایل با تگ و کاور جدید دوباره آپلود می‌شه، آهنگ ذخیره می‌شه، بعدش (کانال) و کد."""
     d = context.user_data.get("draft")
     context.user_data.pop("await", None)
     if not d or not d.get("name"):
         await context.bot.send_message(chat_id, "این مرحله منقضی شده. آهنگ رو دوباره بفرست.")
         return
     name = d["name"]
-    ch_id = single_channel(uid)
+    ch_id = d.get("channel") or single_channel(uid)
     new_id, note = await retag_file(
-        context.bot, chat_id, d["file_id"], name, channel_tag(ch_id),
+        context.bot, chat_id, d["file_id"], name, channel_footer(ch_id),
         duration=d.get("duration"), size=d.get("size"), filename_hint=d.get("file_name"),
         cover=cover,
     )
@@ -1885,7 +2072,7 @@ async def apply_cover(context, chat_id, code, img):
         await context.bot.send_message(chat_id, "این آهنگ پیدا نشد.")
         return
     new_id, note = await retag_file(
-        context.bot, chat_id, song[0], song[1], channel_tag(song_channel(code)), cover=img
+        context.bot, chat_id, song[0], song[1], channel_footer(song_channel(code)), cover=img
     )
     if new_id:
         update_song_file(code, new_id, song[1])
@@ -1959,7 +2146,7 @@ async def h_edit_name(update, context):
     context.user_data.pop("await", None)
     context.user_data.pop("num_for", None)
     new_id, note = await retag_file(
-        context.bot, msg.chat_id, song[0], name, channel_tag(song_channel(code))
+        context.bot, msg.chat_id, song[0], name, channel_footer(song_channel(code))
     )
     update_song_file(code, new_id or song[0], name)
     await msg.reply_text(
@@ -1987,11 +2174,8 @@ async def h_song_num(update, context, editing):
     if editing:
         await msg.reply_text(f"✅ کد آهنگ شد {n}", reply_markup=back_kb(f"a:sd:{code}"))
     else:
-        await msg.reply_text(
-            f"✅ کد {n} ثبت شد.\n\nحالا دموی آهنگ رو بفرست تا با دکمه تو کانال بذارم.\n"
-            "دمو نداری؟ دکمه‌ی زیر ۳۰ ثانیه از خود آهنگ می‌سازه. (/cancel برای رد کردن)",
-            reply_markup=cut_kb(code),
-        )
+        text, kb = caption_prompt(context, code)
+        await msg.reply_text(f"✅ کد {n} ثبت شد.\n\n{text}", reply_markup=kb)
 
 
 async def h_text_setting(update, context, key, state):
@@ -2097,6 +2281,12 @@ async def handle_input(update, context):
         await h_pref(update, context, "hint")
     elif w == "edit_footer":
         await h_pref(update, context, "footer")
+    elif w == "edit_react":
+        await h_pref(update, context, "react")
+    elif w == "song_caption":
+        await h_song_caption(update, context)
+    elif w == "song_chan0":
+        await update.message.reply_text("کانال رو با دکمه‌ها انتخاب کن. (/cancel برای لغو)")
     elif w == "song_name":
         await h_song_name(update, context)
     elif w == "song_cover":
