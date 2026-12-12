@@ -96,11 +96,13 @@ def init_db():
         query("ALTER TABLE songs ADD COLUMN channel_id INTEGER", fetch=None)
     if "caption" not in cols:
         query("ALTER TABLE songs ADD COLUMN caption TEXT", fetch=None)
+    if "label" not in cols:
+        query("ALTER TABLE songs ADD COLUMN label TEXT", fetch=None)
     bcols = [r[1] for r in query("PRAGMA table_info(bots)")]
     if "chat_id" not in bcols:
         query("ALTER TABLE bots ADD COLUMN chat_id INTEGER", fetch=None)
     query("DROP INDEX IF EXISTS idx_songs_num", fetch=None)
-    query("CREATE UNIQUE INDEX IF NOT EXISTS idx_songs_chan_num ON songs(channel_id, num)", fetch=None)
+    query("DROP INDEX IF EXISTS idx_songs_chan_num", fetch=None)  # کد آزاده، یکتا بودن لازم نیست
     backfill_song_channels()
 
 
@@ -171,7 +173,7 @@ def get_song(code):
 
 
 def get_song_full(code):
-    return query("SELECT code, title, downloads, num, channel_id FROM songs WHERE code=?", (code,), "one")
+    return query("SELECT code, title, downloads, COALESCE(label, CAST(num AS TEXT)), channel_id FROM songs WHERE code=?", (code,), "one")
 
 
 _DIG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -191,13 +193,10 @@ def code_by_num(n):
     return row[0] if row else None
 
 
-def set_song_num(code, n):
-    owner = query(
-        "SELECT code FROM songs WHERE num=? AND channel_id IS ?", (n, song_channel(code)), "one"
-    )
-    if owner and owner[0] != code:
-        return False
-    query("UPDATE songs SET num=? WHERE code=?", (n, code), None)
+def set_song_num(code, label):
+    """کد آهنگ: هر متنی که ادمین بنویسه (12 یا xmp01 یا ...). خالی = بدون کد."""
+    label = (str(label) if label is not None else "").strip()
+    query("UPDATE songs SET label=? WHERE code=?", (label or None, code), None)
     return True
 
 
@@ -274,7 +273,7 @@ def list_songs(page, ids=None):
     else:
         where, params = f"WHERE channel_id IN ({_in(ids)})", tuple(ids)
     return query(
-        f"SELECT code, title, downloads, num FROM songs {where} ORDER BY rowid DESC LIMIT ? OFFSET ?",
+        f"SELECT code, title, downloads, COALESCE(label, CAST(num AS TEXT)) FROM songs {where} ORDER BY rowid DESC LIMIT ? OFFSET ?",
         params + (PER_PAGE, page * PER_PAGE),
     )
 
@@ -769,7 +768,7 @@ def post_caption(title, num, chat_id, user_caption=""):
     """کپشن پست دمو داخل کانال (HTML)."""
     cap = f"🎵 <b>{html.escape(title)}</b>"
     if num:
-        cap += f"\n🔢 کد: <b>{num}</b>"
+        cap += f"\n🔢 کد: <b>{html.escape(str(num))}</b>"
     if user_caption:
         cap += f"\n\n<blockquote>{html.escape(user_caption)}</blockquote>"
     if deco_on(chat_id):
@@ -1311,7 +1310,7 @@ OWNER_ONLY = {"ad", "adadd", "addel", "bk"}
 SCOPED_OK = {
     "home", "sg", "sd", "ss", "sx", "sy", "sn", "sm", "nm", "num", "uch", "st",
     "tp", "tpc", "tph", "tpx", "tpf", "tpr",
-    "cv", "cx", "pb", "pn", "ec", "ecd", "tcv", "tpd", "tpe", "tpt", "dch", "cps",
+    "cv", "cx", "pb", "pn", "ec", "ecd", "tcv", "tpd", "tpe", "tpt", "dch", "cps", "nc",
 }
 OWNER_STATES = {"add_channel", "add_sponsor", "add_bot", "add_admin", "ban_user", "edit_welcome", "edit_join", "broadcast"}
 
@@ -1354,7 +1353,7 @@ async def admin_cb(update, context):
     if not is_owner(uid) and act not in SCOPED_OK:
         await q.answer("فقط مالک دسترسی داره", show_alert=True)
         return
-    if act in ("sd", "ss", "sx", "sy", "sn", "sm", "ec", "ecd", "pn", "cps") and not can_song(uid, arg):
+    if act in ("sd", "ss", "sx", "sy", "sn", "sm", "ec", "ecd", "pn", "cps", "nc") and not can_song(uid, arg):
         await q.answer("این آهنگ برای کانال تو نیست", show_alert=True)
         return
     if act in ("tpc", "tph", "tpx", "tpf", "tpr", "tcv", "tpd", "tpe", "tpt") and not can_channel(uid, int(arg)):
@@ -1494,6 +1493,12 @@ async def admin_cb(update, context):
         await edit(q, f"📢 کانال: {ch[1] if ch else arg}")
         context.user_data["await"] = "song_name"
         await context.bot.send_message(q.message.chat_id, NAME_PROMPT, reply_markup=name_kb(d.get("suggest")))
+    elif act == "nc":
+        context.user_data.pop("await", None)
+        context.user_data.pop("num_for", None)
+        set_song_num(arg, "")
+        text, kb = caption_prompt(context, arg)
+        await edit(q, text, kb)
     elif act == "cps":
         context.user_data.pop("await", None)
         context.user_data.pop("num_for", None)
@@ -1579,7 +1584,7 @@ async def admin_cb(update, context):
     elif act == "sn":
         _ask(context, "edit_num")
         context.user_data["num_for"] = arg
-        await edit(q, "کد جدید آهنگ رو (فقط عدد) بفرست:", back_kb(f"a:sd:{arg}"))
+        await edit(q, "کد جدید آهنگ رو بفرست (عدد یا متن، مثلاً 12 یا xmp01):", back_kb(f"a:sd:{arg}"))
     elif act == "num":
         code = context.user_data.get("num_for")
         if not code or not set_song_num(code, int(arg)):
@@ -1879,15 +1884,17 @@ async def h_ban(update, context):
 
 
 def num_prompt(context, code):
-    """سؤال کد آهنگ + دکمه‌ی پیشنهاد کد بعدی (برای همون کانال) + برگشت."""
+    """سؤال کد آهنگ (هر متنی؛ عدد یا مثلاً xmp01) + بدون کد + برگشت."""
     context.user_data["await"] = "song_num"
     context.user_data["num_for"] = code
-    nxt = next_num(song_channel(code))
-    rows = []
-    if nxt:
-        rows.append([btn(f"✅ استفاده از کد {nxt}", f"a:num:{nxt}")])
-    rows.append([btn("🔙 برگشت", f"a:pb:{code}")])
-    return "🔢 کد این آهنگ چنده؟ عدد رو بفرست.\n(/cancel برای لغو)", InlineKeyboardMarkup(rows)
+    rows = [
+        [btn("⏭ بدون کد", f"a:nc:{code}")],
+        [btn("🔙 برگشت", f"a:pb:{code}")],
+    ]
+    return (
+        "🔢 کد این آهنگ چیه؟ هر چی دوست داری بنویس (عدد یا متن، مثلاً 12 یا xmp01).\n"
+        "نمی‌خوای؟ «⏭ بدون کد» رو بزن. (/cancel برای لغو)"
+    ), InlineKeyboardMarkup(rows)
 
 
 async def after_song_saved(context, chat_id, uid, code, title, ch_id, note=""):
@@ -2173,24 +2180,18 @@ async def h_edit_name(update, context):
 async def h_song_num(update, context, editing):
     msg = update.message
     code = context.user_data.get("num_for")
-    t = norm_digits((msg.text or "").strip())
-    if not code or not re.fullmatch(r"\d{1,7}", t) or int(t) == 0:
-        await msg.reply_text("فقط یه عدد بفرست (مثلاً 177). /cancel برای لغو")
+    t = (msg.text or "").strip()
+    if not code or not t or len(t) > 30:
+        await msg.reply_text("یه کد (حداکثر ۳۰ حرف) بفرست؛ عدد یا متن، مثلاً 12 یا xmp01. (/cancel برای لغو)")
         return
-    n = int(t)
-    if not set_song_num(code, n):
-        other = query(
-            "SELECT title FROM songs WHERE num=? AND channel_id IS ?", (n, song_channel(code)), "one"
-        )
-        await msg.reply_text(f"❌ کد {n} برای «{other[0] if other else ''}» استفاده شده. یه عدد دیگه بفرست.")
-        return
+    set_song_num(code, t)
     context.user_data.pop("await", None)
     context.user_data.pop("num_for", None)
     if editing:
-        await msg.reply_text(f"✅ کد آهنگ شد {n}", reply_markup=back_kb(f"a:sd:{code}"))
+        await msg.reply_text(f"✅ کد آهنگ شد {t}", reply_markup=back_kb(f"a:sd:{code}"))
     else:
         text, kb = caption_prompt(context, code)
-        await msg.reply_text(f"✅ کد {n} ثبت شد.\n\n{text}", reply_markup=kb)
+        await msg.reply_text(f"✅ کد {t} ثبت شد.\n\n{text}", reply_markup=kb)
 
 
 async def h_text_setting(update, context, key, state):
